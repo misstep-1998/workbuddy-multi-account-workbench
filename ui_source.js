@@ -723,7 +723,8 @@ function actRow(uid) {
   return '';
 }
 function loadActivity(cb) {
-  api('/__wb_activity__').then(function (d) {
+  // 注意：shell 自有接口不能用 api()（它会加 /shell-api 前缀转发给引擎 → 404）
+  fetch('/__wb_activity__').then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }).then(function (d) {
     state.activity = (d && d.rows) || [];
     if (cb) cb(state.activity);
   }).catch(function () { state.activity = []; if (cb) cb([]); });
@@ -741,7 +742,8 @@ var DAILY_CHAT_TOPICS = [
 function sendDailyChat(uid) {
   var msg = DAILY_CHAT_TOPICS[Math.floor(Math.random() * DAILY_CHAT_TOPICS.length)];
   toast(t('正在发送：', 'Sending: ') + msg);
-  api('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }) })
+  fetch('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }) })
+    .then(function (r) { return r.json(); })
     .then(function (d) {
       if (d && d.ok) { toast(d.msg || t('已发送', 'Sent')); loadActivity(function () { if (state.view === 'checkin') render('checkin'); }); }
       else toast((d && d.msg) || t('发送失败', 'Send failed'), true);
@@ -754,7 +756,8 @@ function sendMsgTo(uid) {
   var msg = window.prompt(t('给该账号发送一条消息（发送后会等对方回复生成完再关闭）', 'Send a message (waits until the reply finishes)'), '今天天气怎么样？');
   if (!msg) return;
   toast(t('发送中…', 'Sending…'));
-  api('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }) })
+  fetch('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }) })
+    .then(function (r) { return r.json(); })
     .then(function (d) {
       if (d && d.ok) toast(d.msg || t('已发送', 'Sent'));
       else toast((d && d.msg) || t('发送失败', 'Send failed'), true);
@@ -799,11 +802,26 @@ function viewCheckin() {
   var totalAll = accts.reduce(function (s, x) { return s + (x.total || 0); }, 0);
   var maxStreak = accts.reduce(function (m, x) { return Math.max(m, x.streak || 0); }, 0);
   var totalCheckedDays = accts.reduce(function (s, x) { return s + (x.streak || 0); }, 0);
-  html += '<div class="section"><div class="grid g4">' +
-    statCard(t('今日已签', 'Checked Today'), checked + ' / ' + accts.length, t('个', 'accts'), 'check green', t('今日签到完成', 'Today check-in done')) +
+  // 分类一：领取积分的天数（加油站签到）
+  html += '<div class="section"><div class="section-head"><div class="h2"><span class="bar"></span>' +
+    t('领取积分的天数', 'Days earning points') + '</div></div><div class="grid g4">' +
+    statCard(t('今日已签', 'Checked Today'), checked + ' / ' + accts.length, t('个', 'accts'), 'check green', t('今日已领取积分', 'Points claimed today')) +
     statCard(t('今日获得', 'Earned Today'), totalPts.toLocaleString(), t('分', 'pts'), 'coin gold', t('今日签到积分', 'Today check-in points')) +
     statCard(t('累计签到', 'Total Check-in'), totalAll.toLocaleString(), t('分', 'pts'), 'users blue', t('各账号累计签到积分', 'All accounts total')) +
-    statCard(t('最长连续', 'Best Streak'), maxStreak, t('天', 'days'), 'fire purple', t('坚持签到中', 'Keep going')) +
+    statCard(t('最长连签', 'Best Streak'), maxStreak, t('天', 'days'), 'fire purple', t('连续领取积分天数', 'Consecutive claim days')) +
+  '</div></div>';
+  // 分类二：活跃天数（成长计划活跃打卡）
+  var act = state.activity || [];
+  var actOk = act.filter(function (a) { return a.ok && (a.todayScore || 0) > 0; }).length;
+  var actMonth = act.reduce(function (s, a) { return s + (a.monthDays || 0); }, 0);
+  var actBest = act.reduce(function (m, a) { return Math.max(m, a.streak || 0); }, 0);
+  var actCards = act.reduce(function (s, a) { return s + (a.cards || 0); }, 0);
+  html += '<div class="section"><div class="section-head"><div class="h2"><span class="bar"></span>' +
+    t('活跃天数', 'Activity days') + '</div></div><div class="grid g4">' +
+    statCard(t('今日已打卡', 'Checked Today'), actOk + ' / ' + (act.length || accts.length), t('个', 'accts'), 'check green', t('今日有活跃记录', 'Active today')) +
+    statCard(t('本月活跃', 'Active This Month'), actMonth, t('天', 'days'), 'coin gold', t('本月累计活跃天数', 'Active days this month')) +
+    statCard(t('最长连续活跃', 'Best Active Streak'), actBest, t('天', 'days'), 'users blue', t('连续活跃天数', 'Consecutive active days')) +
+    statCard(t('补登卡', 'Make-up Cards'), actCards, t('张', 'cards'), 'fire purple', t('可补登过去缺席的天', 'Cards to make up missed days')) +
   '</div></div>';
   html += '<div class="section"><div class="section-head"><div class="h2"><span class="bar"></span>账号签到状态</div></div>';
   html += accts.length ? '<div class="acct-grid">' + accts.map(function (x) {
