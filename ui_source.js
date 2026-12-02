@@ -709,7 +709,40 @@ function viewCredits() {
   return html;
 }
 
+
+// ---------- 成长计划活跃状态（与积分签到是两套机制） ----------
+function actRow(uid) {
+  var rows = state.activity || [];
+  for (var i = 0; i < rows.length; i++) {
+    if (rows[i].uid === uid) {
+      if (!rows[i].ok) return '';
+      var tag = rows[i].todayScore > 0 ? '今日已打卡' : '今日未打卡';
+      return tag + ' · 连续 ' + (rows[i].streak || 0) + ' 天 · 本月 ' + (rows[i].monthDays || 0) + ' 天 · 补登卡 ' + (rows[i].cards || 0);
+    }
+  }
+  return '';
+}
+function loadActivity(cb) {
+  api('/__wb_activity__').then(function (d) {
+    state.activity = (d && d.rows) || [];
+    if (cb) cb(state.activity);
+  }).catch(function () { state.activity = []; if (cb) cb([]); });
+}
+// 给指定账号发一条消息（网页版对话页）
+function sendMsgTo(uid) {
+  var msg = window.prompt(t('给该账号发送一条消息（网页版对话，不计入成长计划活跃打卡）', 'Send a message to this account (web chat, not counted for activity)'), '签到');
+  if (!msg) return;
+  toast(t('发送中…', 'Sending…'));
+  api('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }) })
+    .then(function (d) {
+      if (d && d.ok) toast(d.msg || t('已发送', 'Sent'));
+      else toast((d && d.msg) || t('发送失败', 'Send failed'), true);
+    })
+    .catch(function (e) { toast(t('发送失败：', 'Send failed: ') + e.message, true); });
+}
+
 function viewCheckin() {
+  if (!state.activity) loadActivity(function () { if (state.view === 'checkin') render('checkin'); });
   var s = state.stats || {};
   var accts = acctList();
   var checked = accts.filter(function (x) { return x.checked; }).length;
@@ -730,6 +763,16 @@ function viewCheckin() {
         : '<button class="btn btn-ghost" onclick="setCheckinMode(\'auto\')">' + t('自动每日签到', 'Auto Daily Check-in') + '</button>') +
       '<button class="btn btn-ghost" onclick="loadData(\'checkin\')">' + ICONS.refresh + ' ' + t('刷新状态', 'Refresh') + '</button></div></div></div></div>';
   html += statusBoxHtml();
+  // 两种机制说明：积分签到（自动）+ 活跃打卡（需官方客户端）
+  html += '<div class="section"><div class="note-box">' +
+    '<div class="note-title">' + t('两种打卡，别搞混', 'Two different check-ins') + '</div>' +
+    '<div class="note-line"><b>' + t('① 加油站积分签到', 'Fuel check-in') + '</b>：' +
+      t('点「立即签到全部」即真正调用官方接口领取，每天 +100 积分、可累计连签。', 'Click "Check In All Now" to actually call the official API: +100 pts/day with streak.') + '</div>' +
+    '<div class="note-line"><b>' + t('② 成长计划活跃打卡', 'Growth activity') + '</b>：' +
+      t('官方判定标准是当天在官方客户端里真实使用过（网页版对话不计入）。下面每个账号会显示今日活跃分与连续天数。', 'Official rule: real usage in the official client that day (web chat does not count). Each account below shows today\'s activity score and streak.') + '</div>' +
+    (state.activity && state.activity.length ? '<div class="note-line" style="opacity:.75">' +
+      t('活跃数据来自官方 growth/heatmap 与 growth/streak 接口，实时查询。', 'Activity data comes from the official growth/heatmap and growth/streak APIs, queried live.') + '</div>' : '') +
+  '</div></div>';
   // 签到汇总卡
   var totalPts = accts.reduce(function (s, x) { return s + (x.today || 0); }, 0);
   var totalAll = accts.reduce(function (s, x) { return s + (x.total || 0); }, 0);
@@ -747,6 +790,8 @@ function viewCheckin() {
     var ok = x.status !== 'AUTH_REJECTED' && x.status !== 'AUTH_ERROR' && !/AUTH_REJECTED|AUTH_ERROR/i.test(x.report || '');
     var m = acctMeta(x);
     var avHtml = m.avatar ? '<img class="avatar-img" src="' + esc(m.avatar) + '" alt="">' : esc(initials(m.name));
+    var act = actRow(x.uid);
+    var actHtml = act ? ('<b>' + t('活跃打卡', 'Activity') + '</b>：' + act) : '';
     return '<div class="acct ' + (ok ? '' : 'inactive') + '">' +
       '<div class="acct-head"><div class="avatar ' + avatarClass(x.name) + '">' + avHtml + '</div>' +
         '<div><div class="acct-name">' + esc(m.name) + '</div><div class="acct-uid">' + esc(x.status || '') + '</div></div>' +
@@ -756,7 +801,10 @@ function viewCheckin() {
         '<div><div class="metric-label">累计</div><div class="metric-val gold">' + (x.total || 0).toLocaleString() + '</div></div>' +
         '<div><div class="metric-label">连续</div><div class="metric-val blue">' + (x.streak || 0) + ' 天</div></div>' +
       '</div>' +
-      '<div class="acct-report">' + esc(x.report || '') + '</div></div>';
+      (actHtml ? '<div class="acct-report">' + actHtml + '</div>' : '') +
+      '<div class="acct-report">' + esc(x.report || '') + '</div>' +
+      '<div style="margin-top:8px"><button class="btn btn-ghost" onclick="sendMsgTo(\'' + esc(x.uid || '') + '\')">' +
+        t('给该账号发消息', 'Send message') + '</button></div></div>';
   }).join('') : emptyBox('暂无账号');
   html += '</div></div>';
   return html;
@@ -1253,6 +1301,13 @@ function statusBoxHtml() {
   if (r.kind === 'run') return '<div class="checkin-status run" id="checkinStatus">' + esc(r.msg || '签到执行中…') + '</div>';
   if (r.kind === 'err') return '<div class="checkin-status err" id="checkinStatus">' + esc(r.msg || '签到失败') + '</div>';
   return '<div class="checkin-status done" id="checkinStatus">' + checkinResultHtml(r.job, r.inpage) + '</div>';
+}
+
+// 拉活跃状态后刷新当前视图（签到中心需要）
+function refreshActivity() {
+  loadActivity(function () {
+    if (state.view === 'checkin') render('checkin');
+  });
 }
 
 function renderCheckinResults(j, inpage) {
