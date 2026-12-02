@@ -2021,21 +2021,94 @@ function recordPartition(key, uid) {
     logLine(`partition-map: ${key.slice(0, 16)}… -> uid=${String(uid).slice(0, 8)}`);
   } catch (_) {}
 }
-// uid → 分区 key：注册表 partition_key 优先，映射文件兜底，最后退回 uid 派生
+// uid → 分区 key：独立映射文件优先（登录时写入、引擎清不丢），注册表 partition_key 兜底，
+// 最后退回 uid 派生。注册表的 partition_key 曾被引擎回写清空/污染，不能作为第一优先。
 function partitionKeyForUid(uid) {
+  const m = readPartitionMap();
+  for (const k of Object.keys(m)) { if (m[k] === uid) return k; }
   try {
     const reg = JSON.parse(fs.readFileSync(path.join(ACCOUNTS_DIR, 'accounts.json'), 'utf-8'));
     const a = (reg.accounts || []).find((x) => x.uid === uid);
     if (a && a.partition_key && a.partition_key !== 'default') return a.partition_key;
   } catch (_) {}
-  const m = readPartitionMap();
-  for (const k of Object.keys(m)) { if (m[k] === uid) return k; }
   return String(uid || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 24);
 }
 // 头像 URL 有效性：域名根路径（无路径）的 URL 是误抓（如老数据里的 COS 裸域名），不能当头像用
 function validAvatarUrl(u) {
   if (!u) return false;
   try { return String(new URL(u).pathname).replace(/\/+$/, '').length > 0; } catch (_) { return false; }
+}
+// ---------- 分区救援扫描：找回映射丢失的老分区登录态 ----------
+// 历史 QR 扫码在随机分区留有登录 Cookie，但映射可能丢失（引擎清注册表 partition_key 的老问题），
+// 账号打开时按 uid 派生 key 找不到 Cookie → 被判"未登录"要求重新扫码。
+// 启动后扫描 Partitions 目录：有 workbuddy.cn 会话 Cookie 且未绑定的分区，开隐藏页面认领 uid 并写入映射。
+let rescueRunning = false;
+async function rescuePartitions() {
+  if (rescueRunning) return;
+  rescueRunning = true;
+  try {
+    const reg = JSON.parse(fs.readFileSync(path.join(ACCOUNTS_DIR, 'accounts.json'), 'utf-8'));
+    const knownUids = (reg.accounts || []).map((a) => String(a.uid || '').toLowerCase()).filter(Boolean);
+    if (!knownUids.length) return;
+    const knownNoDash = knownUids.map((u) => u.replace(/-/g, ''));
+    const derivedSet = new Set(knownNoDash.map((u) => u.slice(0, 24)));
+    const map = readPartitionMap();
+    const userData = app.getPath('userData');
+    const partsDir = path.join(userData, 'Partitions');
+    let keys = [];
+    try { keys = fs.readdirSync(partsDir).filter((d) => /^wb-acc-/.test(d)); } catch (_) { return; }
+    logLine(`partition-rescue: 开始扫描 ${keys.length} 个分区`);
+    for (const dir of keys) {
+      const key = dir.replace(/^wb-acc-/, '');
+      if (map[key] || derivedSet.has(key)) continue; // 已绑定 / uid 派生分区本就是兜底，跳过
+      let hasSession = false;
+      try {
+        const ses = session.fromPartition('persist:wb-acc-' + key);
+        const cookies = await ses.cookies.get({});
+        hasSession = cookies.some((c) => (c.name === 'session' || c.name === 'session_2') && c.value &&
+          /(^|\.)workbuddy\.cn$/i.test(c.domain || ''));
+      } catch (_) {}
+      if (!hasSession) continue;
+      logLine(`partition-rescue: ${key.slice(0, 16)}… 有会话 Cookie，开页认领`);
+      // 开隐藏页面识别这个分区属于哪个账号：页面内容/localStorage 里找已知 uid
+      const w = new BrowserWindow({
+        show: false, width: 1000, height: 700,
+        webPreferences: { partition: 'persist:wb-acc-' + key, contextIsolation: true, nodeIntegration: false }
+      });
+      let claimed = '';
+      try {
+        await w.loadURL(APP_HOME_URL);
+        for (let t = 0; t < 3 && !claimed; t++) {
+          await new Promise((r) => setTimeout(r, 2500));
+          try {
+            const raw = await w.webContents.executeJavaScript(`(function(){
+              var hay = '';
+              try { for (var i = 0; i < localStorage.length; i++) { hay += (localStorage.key(i) + '=' + localStorage.getItem(localStorage.key(i)) + ';'); } } catch (e) {}
+              try { hay += document.documentElement.innerHTML.slice(0, 300000); } catch (e2) {}
+              hay = String(hay).toLowerCase().replace(/-/g, '');
+              var uids = ${JSON.stringify(knownNoDash)};
+              for (var j = 0; j < uids.length; j++) { if (uids[j] && hay.indexOf(uids[j]) >= 0) return uids[j]; }
+              return '';
+            })()`);
+            claimed = String(raw || '').toLowerCase();
+          } catch (_) {}
+        }
+      } catch (_) {}
+      try { w.destroy(); } catch (_) {}
+      if (claimed) {
+        const full = knownUids.find((u) => u.replace(/-/g, '') === claimed);
+        if (full) {
+          recordPartition(key, full);
+          logLine(`partition-rescue: ${key.slice(0, 16)}… 认领 uid=${full.slice(0, 8)}`);
+        }
+      }
+    }
+  } catch (e) {
+    logLine('partition-rescue error: ' + String(e.message || e).slice(0, 100));
+  } finally {
+    rescueRunning = false;
+    logLine('partition-rescue: 扫描结束');
+  }
 }
 function patchAccountMeta(uid, patch) {
   try {
@@ -2081,8 +2154,23 @@ function buildAsByUid() {
   });
   return asByUid;
 }
-// /__wb_stats__ 成功响应缓存：引擎异常时兜底返回，保证签到天数不因一次请求失败清零
+// /__wb_stats__ 成功响应缓存：引擎异常时兜底返回，保证签到天数不因一次请求失败清零。
+// 内存缓存（5 分钟）+ 磁盘缓存（重启后仍可用）：启动先读磁盘旧缓存垫底，成功响应随时落盘。
 let lastGoodStats = null;
+function statsCacheFile() { return path.join(APP_DATA || '.', 'stats_cache.json'); }
+function saveStatsCache(body) {
+  try {
+    const tmp = statsCacheFile() + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ at: Date.now(), body }), 'utf-8');
+    fs.renameSync(tmp, statsCacheFile());
+  } catch (_) {}
+}
+function loadStatsCache() {
+  try {
+    const j = JSON.parse(fs.readFileSync(statsCacheFile(), 'utf-8'));
+    if (j && j.body) lastGoodStats = { at: Number(j.at) || 0, body: j.body };
+  } catch (_) {}
+}
 
 function accountByPartitionKey(key) {
   try {
@@ -2098,16 +2186,51 @@ function accountByPartitionKey(key) {
 const AVATAR_SCRIPT = `(function(uidNorm){
   try {
     var urls = [];
-    var nicks = [];       // 高优先级：class/id 含 nick/userName 的元素文本
-    var altNicks = [];    // 低优先级：img alt，易误抓 logo
+    var nicks = [];       // 高优先级：侧边栏「个人版」锚点前面的用户名
+    var hintNicks = [];   // 次优先：class/id 含 nick/userName 的元素文本
+    var altNicks = [];    // 最低优先：img alt，极易误抓（Buddy 伙伴名/Logo），仅作兜底
     function abs(u){
       if(!u) return '';
       try { return new URL(u, location.href).href; } catch(e){ return u; }
     }
     function badNick(s){
       return !s || s.length < 2 || s.length > 20 ||
-        /logo|图标|加载中|请登录|^登录$|^注册$|workbuddy|个人版|工作台|套餐|积分|成长|账单|发票|api|礼品|设置/i.test(s) ||
-        /^https?:|^data:/i.test(s);
+        /logo|图标|加载中|请登录|^登录$|^注册$|workbuddy|工作台|套餐|积分|成长|账单|发票|api|礼品|设置|签到|能量/i.test(s) ||
+        /^https?:|^data:/i.test(s) ||
+        /^[，,。．、·:：;；\\s\\-—|!！?？.]+$/i.test(s);
+    }
+    // 侧边栏用户区形如「用户名，个人版」/「用户名 个人版」/「用户名\\n个人版」，
+    // 用户名在「个人版」前面——这是唯一可靠锚点（Buddy 伙伴名如「暗影喵」绝不能当用户名）
+    function pickBeforePersonal(t) {
+      t = (t || '').replace(/\\s+/g, ' ').trim();
+      if (!t || t.length > 40 || t.indexOf('个人版') < 0) return '';
+      var name = t.slice(0, t.indexOf('个人版')).trim();
+      name = name.replace(/[，,·|:：\\s\\-—]+$/g, '').trim();
+      if (name && !badNick(name) && !/^个人版/.test(name)) return name;
+      return '';
+    }
+    function fromPersonalTag(root, depth) {
+      if (!root || depth > 8) return '';
+      try {
+        var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (var i = 0; i < all.length && i < 1500; i++) {
+          var el = all[i];
+          var t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+          // 叶子文本恰好是「个人版」时，用户名可能在相邻兄弟里 → 用父级文本再解析一次
+          if (el.children.length === 0 && t === '个人版') {
+            var p = pickBeforePersonal(el.parentElement && el.parentElement.textContent);
+            if (p) return p;
+            var gp = pickBeforePersonal(el.parentElement && el.parentElement.parentElement && el.parentElement.parentElement.textContent);
+            if (gp) return gp;
+          }
+          if (t && t.indexOf('个人版') >= 0 && t.length <= 40) {
+            var name = pickBeforePersonal(t);
+            if (name) return name;
+          }
+          if (el.shadowRoot) { var r2 = fromPersonalTag(el.shadowRoot, depth + 1); if (r2) return r2; }
+        }
+      } catch (e) {}
+      return '';
     }
     function collect(root, depth) {
       if (!root || depth > 8) return;
@@ -2132,12 +2255,13 @@ const AVATAR_SCRIPT = `(function(uidNorm){
           var t = (el.textContent || '').trim();
           if (t && !badNick(t) && el.children.length === 0 &&
               /nick(n?ame)?|user.?name|user.?nick|account.?name/i.test(cls)) {
-            nicks.push(t);
+            hintNicks.push(t);
           }
           if (el.shadowRoot) collect(el.shadowRoot, depth + 1);
         }
       } catch (e) {}
     }
+    var personal = fromPersonalTag(document, 0);
     collect(document, 0);
     var uniq = function(a){ var s={},o=[]; a.forEach(function(x){ if(x&&!s[x]){s[x]=1;o.push(x);} }); return o; };
     urls = uniq(urls);
@@ -2151,8 +2275,8 @@ const AVATAR_SCRIPT = `(function(uidNorm){
         if (cand[k].replace(/-/g, '').indexOf(uidNorm) >= 0) { best = cand[k]; break; }
       }
     }
-    var nick = uniq(nicks)[0] || uniq(altNicks)[0] || '';
-    return JSON.stringify({ avatar: best || cand[0] || '', nickname: nick });
+    var nick = personal || uniq(hintNicks)[0] || uniq(altNicks)[0] || '';
+    return JSON.stringify({ avatar: best || cand[0] || '', nickname: nick, personal: !!personal });
   } catch (e) { return JSON.stringify({ avatar: '', nickname: '' }); }
 })('__UID__')`;
 function grabAccountAvatar(view, partition) {
@@ -2181,10 +2305,11 @@ function grabAccountAvatar(view, partition) {
     const meta = (function () { try { return readMeta()[acc.uid] || {}; } catch (_) { return {}; } })();
     const patch = {};
     if (d.avatar && meta.avatar !== d.avatar) patch.avatar = d.avatar;
-    if (d.nickname) {
-      if (!meta.nickname) patch.nickname = d.nickname;
-      // 名称还是"自动识别-/扫码登录-"占位符且用户未自定义时，用识别到的昵称作为显示名
-      if (!acc.custom_name && /^(自动识别|扫码登录)/.test(acc.name || '')) patch.name = d.nickname;
+    if (d.nickname && d.personal) {
+      // 只认「个人版」锚点来源（真实用户名）。alt/类名/客户端解密等兜底来源都可能是
+      // Buddy 伙伴名（暗影喵/大圣喵）或乱码（，），一律不写入——宁缺毋滥。
+      if (meta.nickname !== d.nickname) patch.nickname = d.nickname;
+      if (!acc.custom_name && acc.name !== d.nickname) patch.name = d.nickname;
     }
     if (!Object.keys(patch).length) return;
     const out = patchAccountMeta(acc.uid, patch);
@@ -2615,13 +2740,22 @@ const shellServer = http.createServer(async (req, res) => {
         }
         const body = Object.assign({}, s || {}, { bound: (list || []).length, accounts: list });
         lastGoodStats = { at: Date.now(), body };
+        saveStatsCache(body);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(body));
       } catch (e) {
-        // 兜底：最近一次成功缓存（5 分钟内有效），避免签到天数因一次请求失败清零
+        // 兜底1：内存缓存（5 分钟内有效），避免签到天数因一次请求失败清零
         if (lastGoodStats && Date.now() - lastGoodStats.at < 5 * 60 * 1000) {
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(lastGoodStats.body));
+          return;
+        }
+        // 兜底2：磁盘缓存（不限时长，超过 5 分钟标记 degraded 提示数据可能偏旧）
+        if (lastGoodStats && lastGoodStats.body) {
+          const stale = Date.now() - lastGoodStats.at > 5 * 60 * 1000;
+          const body = Object.assign({}, lastGoodStats.body, stale ? { degraded: true } : {});
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(body));
           return;
         }
         // 连缓存都没有：直接读本地文件拼最小可用数据
@@ -2641,6 +2775,7 @@ const shellServer = http.createServer(async (req, res) => {
           });
           const body = { bound: list.length, accounts: list, degraded: true };
           lastGoodStats = { at: Date.now(), body };
+          saveStatsCache(body);
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(body));
         } catch (e2) {
@@ -2797,7 +2932,9 @@ const shellServer = http.createServer(async (req, res) => {
         const targets = (reg.accounts || []).filter((a) => {
           const m = metaAll[a.uid] || {};
           const namePromoted = a.custom_name || !/^(自动识别|扫码登录)/.test(a.name || '');
-          return !m.avatar || !validAvatarUrl(m.avatar) || !m.nickname || !namePromoted;
+          // 名称曾由自动识别写入（可能被误抓污染）且用户未自定义 → 允许重扫，用「个人版」锚点纠正
+          const nameAuto = !a.custom_name && !!m.nickname && a.name === m.nickname;
+          return !m.avatar || !validAvatarUrl(m.avatar) || !m.nickname || !namePromoted || nameAuto;
         });
         // 优先：从官方客户端凭据文件提取头像（明文）；昵称是加密信封，借官方运行时解密
         const clientAv = readClientAvatar();
@@ -2826,17 +2963,19 @@ const shellServer = http.createServer(async (req, res) => {
               if (d.avatar || d.nickname) break;
             }
             try { w.destroy(); } catch (_) {}
-            // 页面抓不到昵称但官方凭据里有（客户端同步账号）→ 用解密昵称兜底
-            if (!d.nickname && nickMap[acc.uid]) d.nickname = nickMap[acc.uid];
+            // 注意：官方客户端解密昵称（nickMap）不可用作兜底——那里面存的是 Buddy 伙伴名
+            // （暗影喵/大圣喵），正是名称误抓的污染源之一。名称只认「个人版」锚点。
           }
           if (d.avatar || d.nickname) {
             if (d.avatar && !validAvatarUrl(d.avatar)) d.avatar = '';
             const meta0 = readMeta()[acc.uid] || {};
             const patch = {};
             if (d.avatar && validAvatarUrl(d.avatar) && meta0.avatar !== d.avatar) patch.avatar = d.avatar;
-            if (d.nickname && !meta0.nickname) patch.nickname = d.nickname;
-            // 与登录页抓取一致：占位名自动升级为识别到的昵称
-            if (d.nickname && !acc.custom_name && /^(自动识别|扫码登录)/.test(acc.name || '')) patch.name = d.nickname;
+            if (d.nickname && d.personal) {
+              // 只认「个人版」锚点（真实用户名）；其他来源（alt/客户端解密）都是 Buddy 名污染源，不写
+              if (meta0.nickname !== d.nickname) patch.nickname = d.nickname;
+              if (!acc.custom_name && acc.name !== d.nickname) patch.name = d.nickname;
+            }
             if (Object.keys(patch).length) {
               const out = patchAccountMeta(acc.uid, patch);
               results.push({ uid: acc.uid, ok: out.ok, avatar: !!patch.avatar, nickname: !!(patch.nickname || patch.name), source: clientAv && clientAv.uid === acc.uid ? 'client' : 'page' });
@@ -3327,6 +3466,10 @@ if (!gotLock) {
     APP_DATA = path.join(app.getPath('userData'), 'desktop-app');
     fs.mkdirSync(APP_DATA, { recursive: true });
     fs.mkdirSync(ACCOUNTS_DIR, { recursive: true });
+    // 启动即读上次成功的统计数据落盘缓存：引擎没起来时界面也有数据显示（degraded 标记偏旧）
+    loadStatsCache();
+    // 分区救援：延迟 20 秒后台扫描映射丢失的历史分区（避免抢启动窗口的资源和网络）
+    setTimeout(() => { rescuePartitions().catch(() => {}); }, 20000);
     // 启动即应用签到模式：自动模式在托盘建图标（关闭窗口→后台常驻），手动模式不建
     try { applyCheckinMode(readShellCfg()); } catch (_) {}
 
