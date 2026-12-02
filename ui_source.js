@@ -728,9 +728,30 @@ function loadActivity(cb) {
     if (cb) cb(state.activity);
   }).catch(function () { state.activity = []; if (cb) cb([]); });
 }
+// 日常闲聊话题池（每次随机挑一句，只发一条）
+var DAILY_CHAT_TOPICS = [
+  '今天天气怎么样？',
+  '今天温度多少度？',
+  '今天适合穿什么衣服？',
+  '今天的运势怎么样？',
+  '查看今天的星座运势',
+  '今天有什么适合做的事吗？'
+];
+// 给指定账号随机发一句日常问候，等对方回复生成完再收尾
+function sendDailyChat(uid) {
+  var msg = DAILY_CHAT_TOPICS[Math.floor(Math.random() * DAILY_CHAT_TOPICS.length)];
+  toast(t('正在发送：', 'Sending: ') + msg);
+  api('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }) })
+    .then(function (d) {
+      if (d && d.ok) { toast(d.msg || t('已发送', 'Sent')); loadActivity(function () { if (state.view === 'checkin') render('checkin'); }); }
+      else toast((d && d.msg) || t('发送失败', 'Send failed'), true);
+    })
+    .catch(function (e) { toast(t('发送失败：', 'Send failed: ') + e.message, true); });
+}
+
 // 给指定账号发一条消息（网页版对话页）
 function sendMsgTo(uid) {
-  var msg = window.prompt(t('给该账号发送一条消息（网页版对话，不计入成长计划活跃打卡）', 'Send a message to this account (web chat, not counted for activity)'), '签到');
+  var msg = window.prompt(t('给该账号发送一条消息（发送后会等对方回复生成完再关闭）', 'Send a message (waits until the reply finishes)'), '今天天气怎么样？');
   if (!msg) return;
   toast(t('发送中…', 'Sending…'));
   api('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }) })
@@ -803,8 +824,11 @@ function viewCheckin() {
       '</div>' +
       (actHtml ? '<div class="acct-report">' + actHtml + '</div>' : '') +
       '<div class="acct-report">' + esc(x.report || '') + '</div>' +
-      '<div style="margin-top:8px"><button class="btn btn-ghost" onclick="sendMsgTo(\'' + esc(x.uid || '') + '\')">' +
-        t('给该账号发消息', 'Send message') + '</button></div></div>';
+      '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">' +
+        '<button class="btn btn-ghost" onclick="sendMsgTo(\'' + esc(x.uid || '') + '\')">' +
+          t('给该账号发消息', 'Send message') + '</button>' +
+        '<button class="btn btn-ghost" onclick="sendDailyChat(\'' + esc(x.uid || '') + '\')">' +
+          t('打个招呼（随机一句）', 'Say hi (random)') + '</button></div></div>';
   }).join('') : emptyBox('暂无账号');
   html += '</div></div>';
   return html;
