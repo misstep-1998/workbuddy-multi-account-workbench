@@ -55,7 +55,7 @@ npm run dist
 ```json
 {
   "version": "v3.1",
-  "url": "https://github.com/YOUR_NAME/YOUR_REPO/releases/tag/v3.1",
+  "url": "https://github.com/misstep-1998/workbuddy-multi-account-workbench/releases/tag/v3.1",
   "note": "修复 xxx，新增 yyy"
 }
 ```

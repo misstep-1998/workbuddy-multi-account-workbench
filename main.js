@@ -2274,7 +2274,7 @@ const shellServer = http.createServer(async (req, res) => {
   if (url === '/__wb_check_update__' && method === 'GET') {
     (async () => {
       try {
-        const remoteUrl = process.env.WB_UPDATE_URL || 'https://raw.githubusercontent.com/workbuddy/multi-account-workbench/main/version.json';
+        const remoteUrl = process.env.WB_UPDATE_URL || 'https://raw.githubusercontent.com/misstep-1998/workbuddy-multi-account-workbench/main/version.json';
         const https = require('https');
         const j = await new Promise((resolve, reject) => {
           const r = https.get(remoteUrl, { timeout: 8000 }, (res) => {
