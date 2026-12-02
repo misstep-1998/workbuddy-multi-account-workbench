@@ -713,11 +713,14 @@ function viewCredits() {
 // ---------- 成长计划活跃状态（与积分签到是两套机制） ----------
 function actRow(uid) {
   var rows = state.activity || [];
+  var key = String(uid || '').slice(0, 8);   // 统计里的 uid 是 8 位短前缀，活跃数据是完整 uuid
   for (var i = 0; i < rows.length; i++) {
-    if (rows[i].uid === uid) {
+    if (String(rows[i].uid || '').slice(0, 8) === key) {
       if (!rows[i].ok) return '';
+      // 只说今天打没打卡；补登卡属于这个账号自己，有才显示
       var tag = rows[i].todayScore > 0 ? '今日已打卡' : '今日未打卡';
-      return tag + ' · 连续 ' + (rows[i].streak || 0) + ' 天 · 本月 ' + (rows[i].monthDays || 0) + ' 天 · 补登卡 ' + (rows[i].cards || 0);
+      if (rows[i].cards > 0) tag += ' · 补登卡 ' + rows[i].cards + ' 张';
+      return t('活跃打卡', 'Activity') + '：' + tag;
     }
   }
   return '';
@@ -810,18 +813,12 @@ function viewCheckin() {
     statCard(t('累计签到', 'Total Check-in'), totalAll.toLocaleString(), t('分', 'pts'), 'users blue', t('各账号累计签到积分', 'All accounts total')) +
     statCard(t('最长连签', 'Best Streak'), maxStreak, t('天', 'days'), 'fire purple', t('连续领取积分天数', 'Consecutive claim days')) +
   '</div></div>';
-  // 分类二：活跃天数（成长计划活跃打卡）
+  // 分类二：活跃天数（成长计划活跃打卡）——只统计"今日是否真的打卡"，不做跨账号累加
   var act = state.activity || [];
   var actOk = act.filter(function (a) { return a.ok && (a.todayScore || 0) > 0; }).length;
-  var actMonth = act.reduce(function (s, a) { return s + (a.monthDays || 0); }, 0);
-  var actBest = act.reduce(function (m, a) { return Math.max(m, a.streak || 0); }, 0);
-  var actCards = act.reduce(function (s, a) { return s + (a.cards || 0); }, 0);
   html += '<div class="section"><div class="section-head"><div class="h2"><span class="bar"></span>' +
-    t('活跃天数', 'Activity days') + '</div></div><div class="grid g4">' +
-    statCard(t('今日已打卡', 'Checked Today'), actOk + ' / ' + (act.length || accts.length), t('个', 'accts'), 'check green', t('今日有活跃记录', 'Active today')) +
-    statCard(t('本月活跃', 'Active This Month'), actMonth, t('天', 'days'), 'coin gold', t('本月累计活跃天数', 'Active days this month')) +
-    statCard(t('最长连续活跃', 'Best Active Streak'), actBest, t('天', 'days'), 'users blue', t('连续活跃天数', 'Consecutive active days')) +
-    statCard(t('补登卡', 'Make-up Cards'), actCards, t('张', 'cards'), 'fire purple', t('可补登过去缺席的天', 'Cards to make up missed days')) +
+    t('活跃天数', 'Activity days') + '</div></div><div class="grid g1">' +
+    statCard(t('今日已打卡', 'Checked Today'), actOk + ' / ' + (act.length || accts.length), t('个', 'accts'), 'check green', t('今天真正打了卡的账号数', 'Accounts active today')) +
   '</div></div>';
   html += '<div class="section"><div class="section-head"><div class="h2"><span class="bar"></span>账号签到状态</div></div>';
   html += accts.length ? '<div class="acct-grid">' + accts.map(function (x) {
@@ -830,7 +827,7 @@ function viewCheckin() {
     var m = acctMeta(x);
     var avHtml = m.avatar ? '<img class="avatar-img" src="' + esc(m.avatar) + '" alt="">' : esc(initials(m.name));
     var act = actRow(x.uid);
-    var actHtml = act ? ('<b>' + t('活跃打卡', 'Activity') + '</b>：' + act) : '';
+    var actHtml = act ? ('<b>' + t('活跃打卡', 'Activity') + '</b>：' + act.replace(/^活跃打卡：/, '')) : '';
     return '<div class="acct ' + (ok ? '' : 'inactive') + '">' +
       '<div class="acct-head"><div class="avatar ' + avatarClass(x.name) + '">' + avHtml + '</div>' +
         '<div><div class="acct-name">' + esc(m.name) + '</div><div class="acct-uid">' + esc(x.status || '') + '</div></div>' +
@@ -838,7 +835,7 @@ function viewCheckin() {
       '<div class="acct-metrics">' +
         '<div><div class="metric-label">今日积分</div><div class="metric-val green">+' + (x.today || 0) + '</div></div>' +
         '<div><div class="metric-label">累计</div><div class="metric-val gold">' + (x.total || 0).toLocaleString() + '</div></div>' +
-        '<div><div class="metric-label">连续</div><div class="metric-val blue">' + (x.streak || 0) + ' 天</div></div>' +
+        '<div><div class="metric-label">' + t('积分儿', 'Points days') + '</div><div class="metric-val blue">' + (x.streak || 0) + ' ' + t('天', 'days') + '</div></div>' +
       '</div>' +
       (actHtml ? '<div class="acct-report">' + actHtml + '</div>' : '') +
       '<div class="acct-report">' + esc(x.report || '') + '</div>' +
