@@ -711,19 +711,16 @@ function viewCredits() {
 
 
 // ---------- 成长计划活跃状态（与积分签到是两套机制） ----------
-function actRow(uid) {
+// 取某账号的活跃状态：{ok:是否查到, active:今天是否打卡, cards:补登卡张数}
+function actInfo(uid) {
   var rows = state.activity || [];
-  var key = String(uid || '').slice(0, 8);   // 统计里的 uid 是 8 位短前缀，活跃数据是完整 uuid
+  var key = String(uid || '').slice(0, 8);   // 统计里是 8 位短前缀，活跃数据是完整 uuid
   for (var i = 0; i < rows.length; i++) {
     if (String(rows[i].uid || '').slice(0, 8) === key) {
-      if (!rows[i].ok) return '';
-      // 只说今天打没打卡；补登卡属于这个账号自己，有才显示
-      var tag = rows[i].todayScore > 0 ? '今日已打卡' : '今日未打卡';
-      if (rows[i].cards > 0) tag += ' · 补登卡 ' + rows[i].cards + ' 张';
-      return t('活跃打卡', 'Activity') + '：' + tag;
+      return { ok: !!rows[i].ok, active: (rows[i].todayScore || 0) > 0, cards: rows[i].cards || 0 };
     }
   }
-  return '';
+  return { ok: false, active: false, cards: 0 };
 }
 function loadActivity(cb) {
   // 注意：shell 自有接口不能用 api()（它会加 /shell-api 前缀转发给引擎 → 404）
@@ -732,26 +729,47 @@ function loadActivity(cb) {
     if (cb) cb(state.activity);
   }).catch(function () { state.activity = []; if (cb) cb([]); });
 }
-// 日常闲聊话题池（每次随机挑一句，只发一条）
+// 日常问候语库（每次随机挑一句，只发一条）——自然日常闲聊，参考常见问候语整理
 var DAILY_CHAT_TOPICS = [
-  '今天天气怎么样？',
-  '今天温度多少度？',
-  '今天适合穿什么衣服？',
-  '今天的运势怎么样？',
-  '查看今天的星座运势',
-  '今天有什么适合做的事吗？'
+  '早上好，今天天气怎么样？',
+  '早安，今天温度多少度？',
+  '早上好，今天打算穿什么衣服？',
+  '早上好，听说今天会下雨，你准备好了吗？',
+  '今天运势怎么样，适合做点什么？',
+  '查看一下今天的星座运势',
+  '早上好，今天有什么特别的计划吗？',
+  '今天的心情怎么样？',
+  '今天适合出门吗？穿什么比较合适？',
+  '早安，最近过得怎么样？',
+  '今天的气温适合喝点什么？',
+  '早上好，今天有什么想聊的？'
 ];
-// 给指定账号随机发一句日常问候，等对方回复生成完再收尾
+// 给指定账号随机发一句日常问候：在"扫码登录"区该账号自己的浏览器窗口里操作，
+// 点 logo 回首页 → 「在线使用 WorkBuddy」→ 对话页发消息，等回复生成完再收尾
 function sendDailyChat(uid) {
   var msg = DAILY_CHAT_TOPICS[Math.floor(Math.random() * DAILY_CHAT_TOPICS.length)];
   toast(t('正在发送：', 'Sending: ') + msg);
-  fetch('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }) })
-    .then(function (r) { return r.json(); })
-    .then(function (d) {
-      if (d && d.ok) { toast(d.msg || t('已发送', 'Sent')); loadActivity(function () { if (state.view === 'checkin') render('checkin'); }); }
-      else toast((d && d.msg) || t('发送失败', 'Send failed'), true);
-    })
-    .catch(function (e) { toast(t('发送失败：', 'Send failed: ') + e.message, true); });
+  // 先切到该账号的独立浏览器窗口（登录区），后端才能在该窗口内操作
+  var acc = (state.loginAccounts || []).filter(function (a) {
+    return String(a.uid || '').slice(0, 8) === String(uid || '').slice(0, 8);
+  })[0];
+  if (acc && acc.key) {
+    state.loginTab = 'acc:' + acc.key;
+    if (state.view !== 'login') state.view = 'login';
+    render('login');
+  }
+  setTimeout(function () {
+    // 后端最多等约 2 分钟（等回复生成完），这里留 150 秒兜底
+    var ctl = new AbortController();
+    var timer = setTimeout(function () { ctl.abort(); }, 150000);
+    fetch('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }), signal: ctl.signal })
+      .then(function (r) { clearTimeout(timer); return r.json(); })
+      .then(function (d) {
+        if (d && d.ok) { toast(d.msg || t('已发送', 'Sent')); loadActivity(function () { if (state.view === 'checkin') render('checkin'); }); }
+        else toast((d && d.msg) || t('发送失败', 'Send failed'), true);
+      })
+      .catch(function (e) { toast(t('发送失败：', 'Send failed: ') + e.message, true); });
+  }, 1600);
 }
 
 // 给指定账号发一条消息（网页版对话页）
@@ -795,8 +813,8 @@ function viewCheckin() {
     '<div class="note-title">' + t('两种打卡，别搞混', 'Two different check-ins') + '</div>' +
     '<div class="note-line"><b>' + t('① 加油站积分签到', 'Fuel check-in') + '</b>：' +
       t('点「立即签到全部」即真正调用官方接口领取，每天 +100 积分、可累计连签。', 'Click "Check In All Now" to actually call the official API: +100 pts/day with streak.') + '</div>' +
-    '<div class="note-line"><b>' + t('② 成长计划活跃打卡', 'Growth activity') + '</b>：' +
-      t('官方判定标准是当天在官方客户端里真实使用过（网页版对话不计入）。下面每个账号会显示今日活跃分与连续天数。', 'Official rule: real usage in the official client that day (web chat does not count). Each account below shows today\'s activity score and streak.') + '</div>' +
+    '<div class="note-line"><b>' + t('② 成长计划活跃签到', 'Growth activity') + '</b>：' +
+      t('官方规则是「完成一次对话才能被记录」——在账号自己的浏览器窗口里完成一次完整对话（等对方回复完）才算当天打卡，对应右侧账号的「活跃签到」栏。', 'Official rule: a completed conversation counts as that day\'s activity — send a message in the account\'s own browser and wait for the full reply (see the "Activity" column).') + '</div>' +
     (state.activity && state.activity.length ? '<div class="note-line" style="opacity:.75">' +
       t('活跃数据来自官方 growth/heatmap 与 growth/streak 接口，实时查询。', 'Activity data comes from the official growth/heatmap and growth/streak APIs, queried live.') + '</div>' : '') +
   '</div></div>';
@@ -826,8 +844,9 @@ function viewCheckin() {
     var ok = x.status !== 'AUTH_REJECTED' && x.status !== 'AUTH_ERROR' && !/AUTH_REJECTED|AUTH_ERROR/i.test(x.report || '');
     var m = acctMeta(x);
     var avHtml = m.avatar ? '<img class="avatar-img" src="' + esc(m.avatar) + '" alt="">' : esc(initials(m.name));
-    var act = actRow(x.uid);
-    var actHtml = act ? ('<b>' + t('活跃打卡', 'Activity') + '</b>：' + act.replace(/^活跃打卡：/, '')) : '';
+    var act = actInfo(x.uid);
+    var actOk = act.ok && act.active;
+    var actCards = act.cards || 0;
     return '<div class="acct ' + (ok ? '' : 'inactive') + '">' +
       '<div class="acct-head"><div class="avatar ' + avatarClass(x.name) + '">' + avHtml + '</div>' +
         '<div><div class="acct-name">' + esc(m.name) + '</div><div class="acct-uid">' + esc(x.status || '') + '</div></div>' +
@@ -835,15 +854,13 @@ function viewCheckin() {
       '<div class="acct-metrics">' +
         '<div><div class="metric-label">今日积分</div><div class="metric-val green">+' + (x.today || 0) + '</div></div>' +
         '<div><div class="metric-label">累计</div><div class="metric-val gold">' + (x.total || 0).toLocaleString() + '</div></div>' +
-        '<div><div class="metric-label">' + t('积分儿', 'Points days') + '</div><div class="metric-val blue">' + (x.streak || 0) + ' ' + t('天', 'days') + '</div></div>' +
+        '<div><div class="metric-label">' + t('积分签到', 'Points days') + '</div><div class="metric-val blue">' + (x.streak || 0) + ' ' + t('天', 'days') + '</div></div>' +
+        '<div><div class="metric-label">' + t('活跃签到', 'Activity') + '</div><div class="metric-val ' + (actOk ? 'green' : 'warn') + '">' + (actOk ? t('已打卡', 'Done') : t('未打卡', 'No')) + '</div></div>' +
+        '<div><div class="metric-label">' + t('补登卡', 'Make-up') + '</div><div class="metric-val gold">' + (actCards || 0) + ' ' + t('张', '') + '</div></div>' +
       '</div>' +
-      (actHtml ? '<div class="acct-report">' + actHtml + '</div>' : '') +
       '<div class="acct-report">' + esc(x.report || '') + '</div>' +
-      '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">' +
-        '<button class="btn btn-ghost" onclick="sendMsgTo(\'' + esc(x.uid || '') + '\')">' +
-          t('给该账号发消息', 'Send message') + '</button>' +
-        '<button class="btn btn-ghost" onclick="sendDailyChat(\'' + esc(x.uid || '') + '\')">' +
-          t('打个招呼（随机一句）', 'Say hi (random)') + '</button></div></div>';
+      '<div style="margin-top:8px"><button class="btn btn-ghost" onclick="sendDailyChat(\'' + esc(x.uid || '') + '\')">' +
+        t('打个招呼', 'Say hi') + '</button></div></div>';
   }).join('') : emptyBox('暂无账号');
   html += '</div></div>';
   return html;
