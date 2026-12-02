@@ -1,0 +1,19 @@
+# 依赖与构建产物
+node_modules/
+dist/
+app_unpack_tmp/
+asar_stage/
+*.asar
+
+# 备份文件
+*.bak-*
+*.bak
+
+# 含敏感信息的本机文件（凭据/账号数据绝不上传）
+build/avatar_b64.txt
+*.info
+account_stats.json
+feedback.json
+daily-task-state.json
+shell_config.json
+*.log
