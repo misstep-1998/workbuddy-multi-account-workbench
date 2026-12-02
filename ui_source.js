@@ -106,10 +106,13 @@ function openSettings() {
         '<div class="modal-actions" style="justify-content:flex-start"><button class="btn btn-ghost btn-sm" onclick="backSetMenu()">' + t('‹ 返回', '‹ Back') + '</button></div>';
     } else if (kind === 'feedback') {
       menu.style.display = 'none';
-      // 极简反馈页：无文字，仅底部居中一排圆形小图标（抖音），为后续 GitHub 等图标预留扩展位
-      pane.innerHTML = '<div style="display:flex;flex-direction:column;min-height:150px">' +
+      // 反馈页：一句话 + 底部居中一排圆形小图标（抖音），为后续 GitHub 等图标预留扩展位
+      pane.innerHTML = '<div style="display:flex;flex-direction:column;min-height:170px">' +
         '<div style="flex:1"></div>' +
-        '<div id="fbLinks" style="display:flex;justify-content:center;align-items:center;gap:18px;padding:10px 0 6px">' +
+        '<div style="text-align:center;font-size:14px;line-height:1.7;color:var(--text,#e8ecf5)">' +
+          t('此软件完全免费开源，如有问题及时反馈', 'This software is completely free and open source. Please report any issues.') +
+        '</div>' +
+        '<div id="fbLinks" style="display:flex;justify-content:center;align-items:center;gap:18px;padding:16px 0 6px">' +
           '<img id="fbDouyin" src="/__wb_douyin_icon__" alt="" title="' + t('抖音主页', 'Douyin') + '" ' +
             'style="width:32px;height:32px;cursor:pointer;border-radius:50%;transition:transform .2s">' +
         '</div>' +
