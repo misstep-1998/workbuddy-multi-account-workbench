@@ -1168,7 +1168,7 @@ function doCheckin() {
   api('/api/auto', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
     .then(function (d) {
       if (!d || !d.ok) throw new Error((d && d.report) || '启动失败');
-      setCheckinStatus('已启动：' + (d.report || '签到任务'), 'run');
+      setCheckinStatus(t('签到任务已启动，正在等待真实结果…', 'Check-in started, waiting for real results…'), 'run');
       pollCheckinJob(d.job);
     })
     .catch(function (e) {
@@ -1194,9 +1194,15 @@ function pollCheckinJob(job) {
         emptyPolls++; setTimeout(tick, 1500); return;
       }
       state.busy = false;
-      renderCheckinResults(j);
-      connState(true);
-      loadData(state.view);
+      // 引擎只处理读得到明文凭据的账号；再用页内直签补齐其余账号（真正调到官方接口才算成功）
+      api('/__wb_inpage_checkin__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        .then(function (ip) { return { job: j, inpage: ip }; })
+        .catch(function () { return { job: j, inpage: null }; })
+        .then(function (merged) {
+          renderCheckinResults(merged.job, merged.inpage);
+          connState(true);
+          loadData(state.view);
+        });
     }).catch(function (e) {
       if (tries++ < 60) setTimeout(tick, 2000);
       else { state.busy = false; setCheckinStatus('轮询失败：' + e.message, 'err'); }
@@ -1214,11 +1220,14 @@ function setCheckinStatus(msg, kind) {
   el.textContent = msg;
 }
 
-function checkinResultHtml(j) {
-  var results = j.results || [];
+function checkinResultHtml(j, inpage) {
+  var results = (j && j.results) || [];
+  var ipRows = (inpage && inpage.results) || [];
   var gained = results.reduce(function (s, r) { return s + (Number(r.credits_gained) || 0); }, 0);
   var issues = results.filter(function (r) { return r.needs_attention; }).length;
-  var html = '<div class="ci-sum">本次新领 <b>' + gained + '</b> 分 · ' + results.length + ' 个账号 · ' + issues + ' 项需关注</div>';
+  var total = results.length + ipRows.length;
+  var okTotal = results.filter(function (r) { return !r.needs_attention; }).length + ipRows.filter(function (r) { return r.ok; }).length;
+  var html = '<div class="ci-sum">确认成功 <b>' + okTotal + '</b>/' + total + ' 个账号 · 新领 <b>' + gained + '</b> 分' + (issues ? ' · ' + issues + ' 项需关注' : '') + '</div>';
   html += '<div class="ci-list">';
   results.forEach(function (r) {
     var bad = r.needs_attention || /REJECTED|FAIL|ERROR/i.test(r.result || '');
@@ -1228,6 +1237,13 @@ function checkinResultHtml(j) {
       '<span class="ci-gain">+' + (Number(r.credits_gained) || 0) + '</span></div>' +
       '<div class="ci-report">' + esc(r.report || '') + '</div>';
   });
+  ipRows.forEach(function (r) {
+    html += '<div class="ci-row ' + (r.ok ? 'ok' : 'bad') + '">' +
+      '<span class="ci-name">' + esc(r.name || r.uid || '账号') + '</span>' +
+      '<span class="ci-res">' + esc(r.ok ? (r.claimed ? '签到成功' : '今日已签') : '未成功') + '</span>' +
+      '<span class="ci-gain">' + (r.ok ? '+' + (r.credit || 100) : '—') + '</span></div>' +
+      '<div class="ci-report">' + esc(r.msg || '') + '</div>';
+  });
   return html + '</div>';
 }
 
@@ -1236,16 +1252,28 @@ function statusBoxHtml() {
   if (!r) return '<div class="checkin-status" id="checkinStatus" style="display:none"></div>';
   if (r.kind === 'run') return '<div class="checkin-status run" id="checkinStatus">' + esc(r.msg || '签到执行中…') + '</div>';
   if (r.kind === 'err') return '<div class="checkin-status err" id="checkinStatus">' + esc(r.msg || '签到失败') + '</div>';
-  return '<div class="checkin-status done" id="checkinStatus">' + checkinResultHtml(r.job) + '</div>';
+  return '<div class="checkin-status done" id="checkinStatus">' + checkinResultHtml(r.job, r.inpage) + '</div>';
 }
 
-function renderCheckinResults(j) {
-  state.checkinResult = { kind: 'done', job: j };
+function renderCheckinResults(j, inpage) {
+  state.checkinResult = { kind: 'done', job: j, inpage: inpage };
   var box = $('#checkinStatus');
-  if (box) { box.style.display = 'block'; box.className = 'checkin-status done'; box.innerHTML = checkinResultHtml(j); }
-  var gained = (j.results || []).reduce(function (s, r) { return s + (Number(r.credits_gained) || 0); }, 0);
-  var issues = (j.results || []).filter(function (r) { return r.needs_attention; }).length;
-  toast('签到完成：本次新领 ' + gained + ' 分', issues ? true : false);
+  if (box) { box.style.display = 'block'; box.className = 'checkin-status done'; box.innerHTML = checkinResultHtml(j, inpage); }
+  var rows = (j && j.results) || [];
+  var gained = rows.reduce(function (s, r) { return s + (Number(r.credits_gained) || 0); }, 0);
+  var issues = rows.filter(function (r) { return r.needs_attention; });
+  var okCount = rows.filter(function (r) { return !r.needs_attention; }).length;
+  // 页内直签结果并入统计：只有官方接口真正确认，才算这个账号签到成功
+  var ipRows = (inpage && inpage.results) || [];
+  var ipOk = ipRows.filter(function (r) { return r.ok; }).length;
+  var ipFail = ipRows.filter(function (r) { return !r.ok; });
+  var total = rows.length + ipRows.length;
+  var done = okCount + ipOk;
+  var bad = false, msg;
+  if (!total) { msg = t('签到未执行：引擎没有返回任何账号结果', 'Check-in did not run: engine returned no account results'); bad = true; }
+  else if (ipFail.length) { msg = t('签到未全部成功：' + done + '/' + total + ' 个账号成功，失败：' + ipFail.map(function (r) { return r.name; }).join('、'), 'Not all succeeded: ' + done + '/' + total + ' (' + ipFail.map(function (r) { return r.name; }).join(', ') + ' failed)'); bad = true; }
+  else { msg = t('签到完成：' + done + '/' + total + ' 个账号确认成功', 'Done: ' + done + '/' + total + ' accounts confirmed'); }
+  toast(msg, bad);
 }
 
 function doRefreshBal() {
