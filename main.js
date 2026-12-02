@@ -2196,17 +2196,36 @@ const AVATAR_SCRIPT = `(function(uidNorm){
     function badNick(s){
       return !s || s.length < 2 || s.length > 20 ||
         /logo|图标|加载中|请登录|^登录$|^注册$|workbuddy|工作台|套餐|积分|成长|账单|发票|api|礼品|设置|签到|能量/i.test(s) ||
-        /^https?:|^data:/i.test(s) ||
-        /^[，,。．、·:：;；\\s\\-—|!！?？.]+$/i.test(s);
+        /^https?:|^data:/i.test(s);
+    }
+    // 侧边栏用户区（实测 DOM）：
+    //   <div class="user-info__name-section">
+    //     <span class="user-info__name">用户名</span>
+    //     <span class="user-info__personal-badge">个人版</span>
+    //   </div>
+    // 用户名就在 .user-info__name 里，原样取回（服务端给什么就是什么，连标点也不过滤）。
+    // 找不到该元素时退到「个人版」锚点解析（用户名与「个人版」分属兄弟元素的情况）。
+    function deepQueryCls(root, re, depth) {
+      if (!root || depth > 8) return null;
+      try {
+        var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (var i = 0; i < all.length; i++) {
+          var el = all[i];
+          var cls = (el.className && typeof el.className === 'string') ? el.className : '';
+          if (cls && re.test(cls)) return el;
+          if (el.shadowRoot) { var r = deepQueryCls(el.shadowRoot, re, depth + 1); if (r) return r; }
+        }
+      } catch (e) {}
+      return null;
     }
     // 侧边栏用户区形如「用户名，个人版」/「用户名 个人版」/「用户名\\n个人版」，
-    // 用户名在「个人版」前面——这是唯一可靠锚点（Buddy 伙伴名如「暗影喵」绝不能当用户名）
+    // 用户名在「个人版」前面——这是次级兜底（Buddy 伙伴名如「暗影喵」绝不能当用户名）
     function pickBeforePersonal(t) {
       t = (t || '').replace(/\\s+/g, ' ').trim();
       if (!t || t.length > 40 || t.indexOf('个人版') < 0) return '';
       var name = t.slice(0, t.indexOf('个人版')).trim();
       name = name.replace(/[，,·|:：\\s\\-—]+$/g, '').trim();
-      if (name && !badNick(name) && !/^个人版/.test(name)) return name;
+      if (name && name.length <= 20 && !/^个人版/.test(name)) return name;
       return '';
     }
     function fromPersonalTag(root, depth) {
@@ -2261,7 +2280,21 @@ const AVATAR_SCRIPT = `(function(uidNorm){
         }
       } catch (e) {}
     }
-    var personal = fromPersonalTag(document, 0);
+    // 用户名优先取侧边栏 .user-info__name（官方 DOM 实测），退到「个人版」锚点
+    var unameEl = null;
+    try { unameEl = document.querySelector('.user-info__name'); } catch (e) {}
+    if (!unameEl) unameEl = deepQueryCls(document, /user-info__name/i, 0);
+    var uname = '';
+    var unameVia = '';
+    if (unameEl) {
+      var ut = (unameEl.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (ut && ut.length <= 20) { uname = ut; unameVia = 'user-info__name'; }
+    }
+    if (!uname) {
+      var ptag = fromPersonalTag(document, 0);
+      if (ptag) { uname = ptag; unameVia = 'personal-tag'; }
+    }
+    var personal = unameVia;
     collect(document, 0);
     var uniq = function(a){ var s={},o=[]; a.forEach(function(x){ if(x&&!s[x]){s[x]=1;o.push(x);} }); return o; };
     urls = uniq(urls);
@@ -2275,8 +2308,8 @@ const AVATAR_SCRIPT = `(function(uidNorm){
         if (cand[k].replace(/-/g, '').indexOf(uidNorm) >= 0) { best = cand[k]; break; }
       }
     }
-    var nick = personal || uniq(hintNicks)[0] || uniq(altNicks)[0] || '';
-    return JSON.stringify({ avatar: best || cand[0] || '', nickname: nick, personal: !!personal });
+    var nick = uname || uniq(hintNicks)[0] || uniq(altNicks)[0] || '';
+    return JSON.stringify({ avatar: best || cand[0] || '', nickname: nick, personal: !!personal, via: unameVia });
   } catch (e) { return JSON.stringify({ avatar: '', nickname: '' }); }
 })('__UID__')`;
 function grabAccountAvatar(view, partition) {
@@ -2941,30 +2974,30 @@ const shellServer = http.createServer(async (req, res) => {
         const nickMap = Object.keys(nickCache.map || {}).length ? nickCache.map : await decryptClientNicknames();
         for (const acc of targets) {
           let d = {};
-          // 方式1：官方客户端凭据文件（桌面版登录账号）
-          if (clientAv && clientAv.uid === acc.uid && clientAv.avatar) {
-            d = { avatar: clientAv.avatar, nickname: nickMap[acc.uid] || '' };
+          // 方式1：加载登录分区页面抓取（名称与头像的唯一可信来源：侧边栏 .user-info__name）
+          // 分区 key 用独立映射文件 / 注册表 partition_key 解析，登录态 Cookie 在该分区里
+          const key = partitionKeyForUid(acc.uid);
+          const part = 'persist:wb-acc-' + key;
+          const w = new BrowserWindow({
+            show: false, width: 1100, height: 760,
+            webPreferences: { partition: part, contextIsolation: true, nodeIntegration: false }
+          });
+          try { await w.loadURL(APP_HOME_URL); } catch (_) {}
+          for (let t = 0; t < 4; t++) {
+            await new Promise((r) => setTimeout(r, 2500));
+            try {
+              const code = AVATAR_SCRIPT.replace('__UID__', String(acc.uid || '').replace(/-/g, ''));
+              d = JSON.parse(await w.webContents.executeJavaScript(code) || '{}');
+            } catch (_) { d = {}; }
+            if (d.personal || d.avatar) break;
+          }
+          try { w.destroy(); } catch (_) {}
+          // 方式2：官方客户端凭据文件补头像（明文）；其解密昵称是 Buddy 伙伴名污染源，不采用
+          if ((!d.avatar || !validAvatarUrl(d.avatar)) && clientAv && clientAv.uid === acc.uid && clientAv.avatar) {
+            d.avatar = clientAv.avatar;
+            d.source = 'client';
           } else {
-            // 方式2：加载登录分区页面抓取（浏览器登录账号）
-            // 分区 key 用注册表 partition_key / 独立映射文件解析，登录态 Cookie 在随机分区里
-            const key = partitionKeyForUid(acc.uid);
-            const part = 'persist:wb-acc-' + key;
-            const w = new BrowserWindow({
-              show: false, width: 1100, height: 760,
-              webPreferences: { partition: part, contextIsolation: true, nodeIntegration: false }
-            });
-            try { await w.loadURL(APP_HOME_URL); } catch (_) {}
-            for (let t = 0; t < 4; t++) {
-              await new Promise((r) => setTimeout(r, 2500));
-              try {
-                const code = AVATAR_SCRIPT.replace('__UID__', String(acc.uid || '').replace(/-/g, ''));
-                d = JSON.parse(await w.webContents.executeJavaScript(code) || '{}');
-              } catch (_) { d = {}; }
-              if (d.avatar || d.nickname) break;
-            }
-            try { w.destroy(); } catch (_) {}
-            // 注意：官方客户端解密昵称（nickMap）不可用作兜底——那里面存的是 Buddy 伙伴名
-            // （暗影喵/大圣喵），正是名称误抓的污染源之一。名称只认「个人版」锚点。
+            d.source = 'page';
           }
           if (d.avatar || d.nickname) {
             if (d.avatar && !validAvatarUrl(d.avatar)) d.avatar = '';
@@ -2972,13 +3005,13 @@ const shellServer = http.createServer(async (req, res) => {
             const patch = {};
             if (d.avatar && validAvatarUrl(d.avatar) && meta0.avatar !== d.avatar) patch.avatar = d.avatar;
             if (d.nickname && d.personal) {
-              // 只认「个人版」锚点（真实用户名）；其他来源（alt/客户端解密）都是 Buddy 名污染源，不写
+              // 只认侧边栏 .user-info__name（真实用户名）；其他来源（alt/客户端解密）都是 Buddy 名污染源，不写
               if (meta0.nickname !== d.nickname) patch.nickname = d.nickname;
               if (!acc.custom_name && acc.name !== d.nickname) patch.name = d.nickname;
             }
             if (Object.keys(patch).length) {
               const out = patchAccountMeta(acc.uid, patch);
-              results.push({ uid: acc.uid, ok: out.ok, avatar: !!patch.avatar, nickname: !!(patch.nickname || patch.name), source: clientAv && clientAv.uid === acc.uid ? 'client' : 'page' });
+              results.push({ uid: acc.uid, ok: out.ok, avatar: !!patch.avatar, nickname: !!(patch.nickname || patch.name), via: d.via || '', source: d.source || 'page' });
               if (out.ok) notifyShell('meta-updated', { uid: acc.uid });
             } else {
               results.push({ uid: acc.uid, ok: true, skipped: true });
