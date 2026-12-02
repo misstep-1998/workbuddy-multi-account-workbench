@@ -107,14 +107,16 @@ function openSettings() {
     } else if (kind === 'feedback') {
       menu.style.display = 'none';
       // 反馈页：顶部居中 Logo（透明底头像）+ 一句话 + 底部居中一排圆形小图标（抖音），为后续 GitHub 等图标预留扩展位
-      pane.innerHTML = '<div style="display:flex;flex-direction:column;min-height:200px">' +
+      pane.innerHTML = '<div style="display:flex;flex-direction:column;min-height:200px;align-items:center">' +
         '<div style="flex:1"></div>' +
-        '<img src="/__wb_logo__" alt="" style="width:72px;height:72px;object-fit:contain;border-radius:50%;filter:drop-shadow(0 4px 10px rgba(0,0,0,.25))">' +
+        '<img src="/__wb_logo__" alt="" style="width:72px;height:72px;object-fit:contain;align-self:center;border-radius:50%;filter:drop-shadow(0 4px 10px rgba(0,0,0,.25))">' +
         '<div style="text-align:center;font-size:14px;line-height:1.7;color:var(--text,#e8ecf5);margin-top:16px">' +
           t('此软件完全免费开源，如有问题及时反馈', 'This software is completely free and open source. Please report any issues.') +
         '</div>' +
         '<div id="fbLinks" style="display:flex;justify-content:center;align-items:center;gap:18px;padding:18px 0 6px">' +
           '<img id="fbDouyin" src="/__wb_douyin_icon__" alt="" title="' + t('抖音主页', 'Douyin') + '" ' +
+            'style="width:32px;height:32px;cursor:pointer;border-radius:50%;transition:transform .2s">' +
+          '<img id="fbGithub" src="/__wb_github_icon__" alt="" title="' + t('开源仓库（GitHub）', 'GitHub repo') + '" ' +
             'style="width:32px;height:32px;cursor:pointer;border-radius:50%;transition:transform .2s">' +
         '</div>' +
         '<div style="flex:1"></div>' +
@@ -127,6 +129,16 @@ function openSettings() {
         this.style.transform = 'scale(1.15)';
       });
       pane.querySelector('#fbDouyin').addEventListener('mouseleave', function () {
+        this.style.transform = 'scale(1)';
+      });
+      pane.querySelector('#fbGithub').onclick = function () {
+        fetch('/__wb_open_github__').catch(function () {});
+        toast(t('正在打开开源仓库…', 'Opening GitHub repo…'));
+      };
+      pane.querySelector('#fbGithub').addEventListener('mouseenter', function () {
+        this.style.transform = 'scale(1.15)';
+      });
+      pane.querySelector('#fbGithub').addEventListener('mouseleave', function () {
         this.style.transform = 'scale(1)';
       });
     }
