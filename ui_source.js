@@ -745,6 +745,10 @@ var DAILY_CHAT_TOPICS = [
 // 给指定账号随机发一句日常问候：全程后台隐藏窗口操作，不切换视图、不跳转网页对话框。
 // 后端在该账号自己的持久分区里完成 首页 →「在线使用 WorkBuddy」→ 对话页发消息，等回复结束再关窗。
 function sendDailyChat(uid) {
+  // 防抖：同一账号正在发送时忽略重复点击，避免多窗口互相挤掉会话
+  if (!window.__greetBusy) window.__greetBusy = {};
+  if (window.__greetBusy[uid]) { toast(t('该账号正在发送中，请稍候', 'Already sending to this account'), true); return; }
+  window.__greetBusy[uid] = true;
   var msg = DAILY_CHAT_TOPICS[Math.floor(Math.random() * DAILY_CHAT_TOPICS.length)];
   toast(t('后台发送中：', 'Sending in background: ') + msg);
   // 后端最多等约 4 分钟（等回复生成完），这里留 260 秒兜底
@@ -756,7 +760,8 @@ function sendDailyChat(uid) {
       if (d && d.ok) { toast(d.msg || t('已发送', 'Sent')); loadActivity(function () { if (state.view === 'checkin') render('checkin'); }); }
       else toast((d && d.msg) || t('发送失败', 'Send failed'), true);
     })
-    .catch(function (e) { toast(t('发送失败：', 'Send failed: ') + e.message, true); });
+    .catch(function (e) { toast(t('发送失败：', 'Send failed: ') + e.message, true); })
+    .finally(function () { window.__greetBusy[uid] = false; });
 }
 
 // 切换问候模式：manual 手动点「打个招呼」；auto 每天定时、只给今日活跃未打卡的账号发
