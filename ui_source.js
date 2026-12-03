@@ -750,14 +750,15 @@ function sendDailyChat(uid) {
   if (window.__greetBusy[uid]) { toast(t('该账号正在发送中，请稍候', 'Already sending to this account'), true); return; }
   window.__greetBusy[uid] = true;
   var msg = DAILY_CHAT_TOPICS[Math.floor(Math.random() * DAILY_CHAT_TOPICS.length)];
-  toast(t('后台发送中：', 'Sending in background: ') + msg);
-  // 后端最多等约 4 分钟（等回复生成完），这里留 260 秒兜底
+  toast(t('正在该账号的独立浏览器里发送：', 'Sending in this account\'s own browser: ') + msg);
+  // 后端最多等约 5 分钟（可见窗口要真实加载页面），这里留 340 秒兜底
   var ctl = new AbortController();
-  var timer = setTimeout(function () { ctl.abort(); }, 260000);
+  var timer = setTimeout(function () { ctl.abort(); }, 340000);
   fetch('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }), signal: ctl.signal })
     .then(function (r) { clearTimeout(timer); return r.json(); })
     .then(function (d) {
       if (d && d.ok) { toast(d.msg || t('已发送', 'Sent')); loadActivity(function () { if (state.view === 'checkin') render('checkin'); }); }
+      else if (d && d.needScan) toast((d && d.msg) || t('该账号需要在它的独立浏览器窗口里扫码', 'This account needs a QR scan in its own browser window'), true);
       else toast((d && d.msg) || t('发送失败', 'Send failed'), true);
     })
     .catch(function (e) { toast(t('发送失败：', 'Send failed: ') + e.message, true); })
@@ -901,7 +902,7 @@ function viewCheckin() {
       (greetMode === 'auto'
         ? t('已开启：每天 ', 'Enabled: daily at ') + '<b>' + esc((state.shellCfg && state.shellCfg.greetTime) || '08:20') + '</b>' +
           t(' 自动检查各账号活跃状态，只给今日未打卡的账号随机发一句日常问候，全程后台静默、不跳转页面，等回复生成完再结束。', ' — checks activity and sends one random greeting only to accounts not yet checked in today; runs silently in the background and waits for the full reply.')
-        : t('手动模式：点下方每个账号的「打个招呼」后台发一句；想每天自动补活跃，切换为自动问候（需保持应用在托盘后台运行）。', 'Manual mode: click "Say hi" on an account card to send one message in the background; switch to auto for daily activity check-in (app stays in tray).')) +
+        : t('手动模式：点下方每个账号的「打个招呼」，会在该账号自己的独立浏览器窗口里发一句；想每天自动补活跃，切换为自动问候（需保持应用在托盘后台运行）。', 'Manual mode: click "Say hi" on an account card to send one message inside that account\'s own browser window; switch to auto for daily activity check-in (app stays in tray).')) +
     '</div></div><div class="hero-actions" style="margin-top:10px">' +
       (greetMode === 'auto'
         ? '<button class="btn btn-ghost" onclick="setGreetMode(\'manual\')">' + t('切换为手动问候', 'Switch to Manual') + '</button>'
@@ -961,7 +962,7 @@ function viewCheckin() {
       '</div>' +
       '<div class="acct-report">' + esc(x.report || '') + '</div>' +
       '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">' +
-        '<button class="btn btn-ghost btn-sm" onclick="sendDailyChat(\'' + esc(x.uid || '') + '\')">' + t('打个招呼', 'Say hi') + '</button>' +
+        '<button class="btn btn-ghost btn-sm" title="' + t('在该账号自己的独立浏览器窗口里完成一次对话（首次可能需要扫码一次）', 'Runs inside that account\'s own browser window (may need a one-time QR scan)') + '" onclick="sendDailyChat(\'' + esc(x.uid || '') + '\')">' + t('打个招呼', 'Say hi') + '</button>' +
         '<button class="btn btn-ghost btn-sm" onclick="openSessionSync(\'' + esc(x.uid || '') + '\')">' + t('同步会话', 'Sync session') + '</button>' +
       '</div></div>';
   }).join('') : emptyBox('暂无账号');
@@ -974,14 +975,28 @@ function viewCheckin() {
 // 登录态（Cookie / localStorage）从登录那一刻起就一直留在同一分区，切换标签不会丢。
 function freshLoginPartition() {
   state.newLoginKey = randomPartitionKey();
+  try { localStorage.setItem('wb.newLoginKey', state.newLoginKey); } catch (e) {}
   return 'persist:wb-acc-' + state.newLoginKey;
+}
+// 「新账号」分区是否已被某个已登录账号占用（占用后必须换新，否则会覆盖旧账号会话）
+function newPartitionOccupied() {
+  var acts = state.loginAccounts || [];
+  for (var i = 0; i < acts.length; i++) { if (acts[i].key === state.newLoginKey) return true; }
+  return false;
 }
 function currentLoginPartition() {
   if (state.loginTab && state.loginTab.indexOf('acc:') === 0) {
     var key = state.loginTab.slice(4);
     return 'persist:wb-acc-' + key;   // 每个账号独立持久分区 = 手机多开式隔离
   }
-  if (!state.newLoginKey) freshLoginPartition();
+  if (!state.newLoginKey) {
+    // 复用上次「新账号」的分区：反复点「+」不再新建一堆没用的分区目录
+    var saved = '';
+    try { saved = localStorage.getItem('wb.newLoginKey') || ''; } catch (e) {}
+    state.newLoginKey = saved || freshLoginPartition();
+  }
+  // 已被某个账号占用 → 另起一个干净分区（只换一次，之后稳定）
+  if (newPartitionOccupied()) freshLoginPartition();
   return 'persist:wb-acc-' + state.newLoginKey;
 }
 
@@ -1167,7 +1182,14 @@ function loadLoginAccounts(cb, force) {
 function enterLogin() {
   state.view = 'login';
   function done() {
-    if (!state.loginTab) { state.loginTab = 'new'; freshLoginPartition(); }
+    if (!state.loginTab) {
+      // 默认先展示已有账号的「专属独立浏览器」，而不是一个空白的待扫码分区。
+      // 以前默认就是 'new' → 一进来就是一片空白 + 扫码二维码，
+      // 看着像「又要重新扫码」，其实那些账号早已登录、就在各自的独立浏览器里。
+      var acts = state.loginAccounts || [];
+      state.loginTab = acts.length ? ('acc:' + acts[0].key) : 'new';
+      if (state.loginTab === 'new' && !state.newLoginKey) freshLoginPartition();
+    }
     render('login');
   }
   if (state.loginAccounts) done();
@@ -1177,7 +1199,11 @@ function enterLogin() {
 function switchLoginTab(tab) {
   var wasNew = !state.loginTab || state.loginTab === 'new';
   state.loginTab = tab;
-  if (tab === 'new' && !wasNew) freshLoginPartition(); // 每次点“新账号”都给一个干净的新分区
+  if (tab === 'new' && !wasNew) {
+    // 不再无条件新建分区：反复点「+」不该留下一堆无用分区目录。
+    // 只有该分区已被别的账号占用时，currentLoginPartition() 才会另起一个干净的。
+    if (!state.newLoginKey) freshLoginPartition();
+  }
   render('login');   // 用对应分区重建 webview → 切换账号浏览器
 }
 
@@ -1563,6 +1589,9 @@ if (window.wbShell && window.wbShell.onGrabDone) {
         if (added.length) {
           var fresh = added[added.length - 1];
           state.loginTab = 'acc:' + fresh.key;   // 自动切到刚扫出来的账号专属浏览器
+          // 该「新账号」分区已被刚扫出的账号占用，下次点「+」应当是全新的干净分区
+          try { localStorage.removeItem('wb.newLoginKey'); } catch (e) {}
+          state.newLoginKey = null;
           render('login');
           toast('已识别新账号：' + (fresh.name || fresh.uid.slice(0, 8)));
           state.avatarSwept = false;   // 新账号没有头像，回到总览页时自动补扫
