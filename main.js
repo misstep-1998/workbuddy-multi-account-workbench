@@ -1211,111 +1211,155 @@ async function sendMessageToAccount(uid, message) {
     }
     return false;
   })()`;
+  const log = (m) => logLine('send-msg: ' + m);
+  const t0 = Date.now();
+  // 「在线使用 WorkBuddy」入口可能在当前页跳转，也可能 target=_blank 开新窗口
+  // did-create-window 的第二个参数在不同 Electron 版本可能是 BrowserWindow / WebContents / 代理对象，
+  // 统一只保存引用，后续用 executeJavaScript 能否成功来判断，不调用 isDestroyed
+  let spawnedWc = null;
+  const onNewWindow = (_e, nw) => {
+    try { spawnedWc = (nw && nw.webContents) ? nw.webContents : nw; } catch (_) {}
+  };
+  wc.on('did-create-window', onNewWindow);
   try {
-    // 先把账号页面带到"在线使用 WorkBuddy"入口（首页）或直接 /app，
-    // 两者都拿不到输入框就判定该账号网页登录态失效
-    // 「在线使用 WorkBuddy」入口：可能在当前页跳转，也可能 target=_blank 开新标签页
-    let spawnedWin = null;
-    const onNewWindow = (_e, nw) => { try { spawnedWin = nw; } catch (_) {} };
-    wc.on('did-create-window', onNewWindow);
-    const findInput = async () => {
-      const targets = [];
-      if (spawnedWin && !spawnedWin.isDestroyed()) targets.push(spawnedWin.webContents);
-      targets.push(wc);
+    const cur0 = String(wc.getURL() || '');
+    if (/\/login(\/|\?)/.test(cur0)) {
+      wc.removeListener('did-create-window', onNewWindow);
+      return { ok: false, msg: '该账号网页登录态已失效，请在「扫码登录」里重新扫码' };
+    }
+    // 用该账号自己的分区，走用户验证过的路径：首页 → 点 logo → 点「在线使用 WorkBuddy」→ 对话页
+    // 全程隐藏窗口，不依赖当前页状态，任何电脑装上都能自动复现
+    log('加载账号首页');
+    try { await wc.loadURL('https://www.workbuddy.cn/'); } catch (_) {}
+    await new Promise((r) => setTimeout(r, 3500));
+
+    // ① 点左上角 WorkBuddy logo：若在成长计划等内页，logo 回首页；首页本身也有 logo（点了不动）
+    try {
+      await withTimeout(wc.executeJavaScript(`(function(){
+        var el = document.querySelector('.nav-logo-img') || document.querySelector('.conversation-list-logo');
+        if (el) { el.click(); return 1; }
+        return 0;
+      })()`, true), 5000, 0);
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 1200));
+
+    // ② 点「在线使用 WorkBuddy」：精确选择器 a.wb2-hero__online[href="/app"]，文本兜底
+    // 用 CDP 可信鼠标点击（React 页面普通 el.click() 不生效）
+    let opened = false;
+    for (let i = 0; i < 8; i++) {
+      const raw = await withTimeout(wc.executeJavaScript(`(function(){
+        var el = document.querySelector('a.wb2-hero__online');
+        if (!el) {
+          var as = document.querySelectorAll('a');
+          for (var j = 0; j < as.length; j++) {
+            if ((as[j].textContent || '').replace(/\\s+/g, '').indexOf('在线使用') >= 0) { el = as[j]; break; }
+          }
+        }
+        if (!el) return '{}';
+        try { el.scrollIntoView({ block: 'center' }); } catch (e) {}
+        var r = el.getBoundingClientRect();
+        return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+      })()`, true), 5000, '{}');
+      let pos = {};
+      try { pos = JSON.parse(raw || '{}'); } catch (_) {}
+      if (pos.x && pos.y) {
+        try {
+          if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+          await wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
+          await wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
+          opened = true;
+          log('已点击「在线使用 WorkBuddy」');
+          break;
+        } catch (e) {
+          // CDP 点击失败则退回普通 click
+          await withTimeout(wc.executeJavaScript(`(function(){
+            var el = document.querySelector('a.wb2-hero__online');
+            if (el) { el.click(); return 1; } return 0;
+          })()`, true), 5000, 0);
+          opened = true;
+          log('已点击「在线使用 WorkBuddy」（普通点击兜底）');
+          break;
+        }
+      }
+      await new Promise((r2) => setTimeout(r2, 1500));
+    }
+    if (!opened) log('首页未见「在线使用 WorkBuddy」，直连 /app 兜底');
+
+    // ③ 等对话页就绪：优先看被新开的窗口，再回退当前窗口；若都没有则直连 /app
+    const findInputWc = async () => {
+      const targets = spawnedWc ? [spawnedWc, wc] : [wc];
       for (const w of targets) {
         try {
+          if (typeof w.executeJavaScript !== 'function') continue;
           const r = await withTimeout(w.executeJavaScript(`(function(){
-            var el = document.querySelector('[contenteditable="true"]');
-            if (!el) return 0;
-            var b = el.getBoundingClientRect();
-            return (b.width > 0 && b.height > 0) ? 1 : 0;
+            return document.querySelector('[contenteditable="true"]') ? 1 : 0;
           })()`, true), 5000, 0);
           if (r) return w;
         } catch (_) {}
       }
       return null;
     };
-    const clickOnline = async () => {
-      // 等入口元素出现（首页资源较慢）
-      for (let i = 0; i < 6; i++) {
-        const r = await withTimeout(wc.executeJavaScript(`(function(){
-          var as = document.querySelectorAll('a,button,[role="link"],span,div');
-          for (var i = 0; i < as.length; i++) {
-            var el = as[i];
-            var t = ((el.textContent || '') + ' ' + ((el.getAttribute && el.getAttribute('href')) || '')).replace(/\\s+/g, '');
-            if (t.indexOf('在线使用WorkBuddy') >= 0 || t.indexOf('在线使用') >= 0) {
-              if (el.children.length > 2) continue;   // 只要最内层的那个链接
-              el.click(); return 1;
-            }
+    let send_wc = null;
+    for (let i = 0; i < 16; i++) {
+      await new Promise((r) => setTimeout(r, 1500));
+      send_wc = await findInputWc();
+      if (send_wc) { log('对话页输入框就绪（第 ' + (i + 1) + ' 次轮询）'); break; }
+    }
+    if (!send_wc) {
+      log('入口未进对话页，直连 /app');
+      try { await wc.loadURL('https://www.workbuddy.cn/app'); } catch (_) {}
+      for (let i = 0; i < 12; i++) {
+        await new Promise((r) => setTimeout(r, 1500));
+        send_wc = await findInputWc();
+        if (send_wc) { log('/app 直连拿到输入框'); break; }
+      }
+    }
+    wc.removeListener('did-create-window', onNewWindow);
+    if (!send_wc) {
+      let cur = '';
+      try { cur = String(wc.getURL() || '').slice(0, 80); } catch (_) {}
+      if (/\/login(\/|\?)/.test(cur)) return { ok: false, msg: '该账号网页登录态已失效，请在「扫码登录」里重新扫码' };
+      return { ok: false, msg: '未找到对话输入框（当前页面 ' + cur + '）：该账号网页登录态可能已失效' };
+    }
+
+    // ④ 优先用最近会话发：点开左侧「最近」第一条；没有最近会话就点「新建任务」
+    try {
+      const pick = await withTimeout(send_wc.executeJavaScript(`(function(){
+        var items = document.querySelectorAll('[data-conversation-id][role="button"], .conversation-item[data-conversation-id]');
+        if (!items.length) return '{}';
+        var el = items[0];
+        try { el.scrollIntoView({ block: 'center' }); } catch (e) {}
+        var r = el.getBoundingClientRect();
+        return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+      })()`, true), 6000, '{}');
+      const pos = JSON.parse(pick || '{}');
+      if (pos.x && pos.y) {
+        if (!send_wc.debugger.isAttached()) send_wc.debugger.attach('1.3');
+        await send_wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
+        await send_wc.debugger.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
+        log('已点开最近会话');
+        await new Promise((r) => setTimeout(r, 2500));
+      } else {
+        await withTimeout(send_wc.executeJavaScript(`(function(){
+          var bs = document.querySelectorAll('.conversation-list-tab-button');
+          for (var i = 0; i < bs.length; i++) {
+            if ((bs[i].textContent || '').indexOf('新建任务') >= 0) { bs[i].click(); return 1; }
           }
           return 0;
-        })()`, true), 5000, 0);
-        if (r) return true;
-        await new Promise((r2) => setTimeout(r2, 2000));
+        })()`, true), 6000, 0);
+        log('无最近会话，已点「新建任务」');
+        await new Promise((r) => setTimeout(r, 1500));
       }
-      return false;
-    };
-    let target = null;
-    const t0 = Date.now();
-    const log = (m) => logLine('send-msg: ' + m);
-    try {
-      const cur0 = String(wc.getURL() || '');
-      if (/\/login(\/|\?)/.test(cur0)) {
-        wc.removeListener('did-create-window', onNewWindow);
-        return { ok: false, msg: '该账号网页登录态已失效，请在「扫码登录」里重新扫码' };
-      }
-      // ① 当前页若已是对话页且有输入框，直接用
-      target = await findInput();
-      if (target) log('当前页已有输入框，直接使用');
-      // ② 直连对话页（最可靠：会话有效时这里就能拿到输入框）
-      if (!target) {
-        log('打开对话页 /app');
-        try { await wc.loadURL('https://www.workbuddy.cn/app'); } catch (_) {}
-        for (let i = 0; i < 8; i++) {
-          await new Promise((r) => setTimeout(r, 2000));
-          target = await findInput();
-          if (target) { log('/app 拿到输入框（第 ' + (i + 1) + ' 次轮询）'); break; }
-        }
-      }
-      // ③ 兜底：首页 →「在线使用 WorkBuddy」（用户验证过的路径）
-      if (!target) {
-        log('/app 无输入框，改走首页 → 在线使用 WorkBuddy');
-        try { await wc.loadURL('https://www.workbuddy.cn/'); } catch (_) {}
-        await new Promise((r) => setTimeout(r, 3000));
-        await clickOnline();
-        for (let i = 0; i < 8; i++) {
-          await new Promise((r) => setTimeout(r, 2000));
-          target = await findInput();
-          if (target) { log('在线使用入口拿到输入框'); break; }
-        }
-      }
-      if (!target) log('未能拿到输入框，耗时 ' + Math.round((Date.now() - t0) / 1000) + 's');
-    } catch (e) { log('导航异常：' + String(e.message || e).slice(0, 60)); }
-    wc.removeListener('did-create-window', onNewWindow);
-    // 后续所有操作都在真正带输入框的那个 webContents 上进行
-    const send_wc = target || wc;
-    // 等输入框就绪（页面只加载一次，后续多条消息复用同一窗口）
-    let ready = !!target;
-    if (!ready) {
-      for (let i = 0; i < 6; i++) {
-        await new Promise((r) => setTimeout(r, 2000));
-        try {
-          const r = await send_wc.executeJavaScript(`(function(){
-            var el = document.querySelector('[contenteditable="true"]');
-            if (!el) return 0;
-            var b = el.getBoundingClientRect();
-            return (b.width > 0 && b.height > 0) ? 1 : 0;
-          })()`, true);
-          if (r) { ready = true; break; }
-        } catch (_) {}
-      }
+    } catch (e) { log('会话选择异常：' + String(e.message || e).slice(0, 60)); }
+    // 重新确认输入框（切换会话后 DOM 可能重建）
+    let ready = false;
+    for (let i = 0; i < 8; i++) {
+      try {
+        if (await withTimeout(send_wc.executeJavaScript(`!!document.querySelector('[contenteditable="true"]')`, true), 5000, false)) { ready = true; break; }
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 1000));
     }
-    if (!ready) {
-      let cur = '';
-      try { cur = String(send_wc.getURL() || '').slice(0, 80); } catch (_) {}
-      if (/\/login(\/|\?)/.test(cur)) return { ok: false, msg: '该账号网页登录态已失效，请在「扫码登录」里重新扫码' };
-      return { ok: false, msg: '未找到对话输入框（当前页面 ' + cur + '）：请在「扫码登录」里点该账号头像，进首页后点「在线使用 WorkBuddy」' };
-    }
+    if (!ready) return { ok: false, msg: '选中会话后未找到输入框' };
     const results = [];
     for (const text of list) {
       await send_wc.executeJavaScript(`(function(){
@@ -1326,14 +1370,14 @@ async function sendMessageToAccount(uid, message) {
       // 静默发送：隐藏窗口不需要也不能抢前台焦点（wc.focus() 可能把窗口带到前面）
       // CDP insertText：隐藏窗口里 sendInputEvent 收不到键盘事件，CDP 才能触发 React 的 input 事件
       try {
-        if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
-        wc.debugger.sendCommand('Input.insertText', { text: text });
+        if (!send_wc.debugger.isAttached()) send_wc.debugger.attach('1.3');
+        await send_wc.debugger.sendCommand('Input.insertText', { text: text });
       } catch (e) {
         clipboard.writeText(text);
-        wc.sendInputEvent({ type: 'keyDown', keyCode: 'Control', modifiers: ['control'] });
-        wc.sendInputEvent({ type: 'keyDown', keyCode: 'V', modifiers: ['control'] });
-        wc.sendInputEvent({ type: 'keyUp', keyCode: 'V', modifiers: ['control'] });
-        wc.sendInputEvent({ type: 'keyUp', keyCode: 'Control', modifiers: [] });
+        send_wc.sendInputEvent({ type: 'keyDown', keyCode: 'Control', modifiers: ['control'] });
+        send_wc.sendInputEvent({ type: 'keyDown', keyCode: 'V', modifiers: ['control'] });
+        send_wc.sendInputEvent({ type: 'keyUp', keyCode: 'V', modifiers: ['control'] });
+        send_wc.sendInputEvent({ type: 'keyUp', keyCode: 'Control', modifiers: [] });
       }
       await new Promise((r) => setTimeout(r, 1500));
       const st = JSON.parse(await withTimeout(send_wc.executeJavaScript(`(function(){
