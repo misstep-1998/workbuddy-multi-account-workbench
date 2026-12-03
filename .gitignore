@@ -2,8 +2,10 @@
 node_modules/
 dist/
 app_unpack_tmp/
+app_unpack_sync/
 asar_stage/
 *.asar
+*.lnk
 
 # 备份文件
 *.bak-*

@@ -784,6 +784,69 @@ function sendMsgTo(uid) {
     .catch(function (e) { toast(t('发送失败：', 'Send failed: ') + e.message, true); });
 }
 
+function acctDisplayName(uid) {
+  var all = [];
+  if (state.loginAccounts && state.loginAccounts.length) all = all.concat(state.loginAccounts);
+  if (state.stats && state.stats.accounts) all = all.concat(state.stats.accounts);
+  var hit = all.filter(function (a) {
+    return String(a.uid || '').slice(0, 8) === String(uid || '').slice(0, 8);
+  })[0];
+  if (!hit) return String(uid || '').slice(0, 8);
+  return hit.name || (hit.meta && hit.meta.name) || String(uid || '').slice(0, 8);
+}
+
+// 手动会话同步：选目标账号 → 后端读取源账号当前会话 → 发到目标账号并等待回复
+function openSessionSync(fromUid) {
+  var fromName = acctDisplayName(fromUid);
+  var targets = (state.loginAccounts || []).filter(function (a) {
+    return a.uid && String(a.uid).slice(0, 8) !== String(fromUid || '').slice(0, 8);
+  });
+  if (!targets.length) { toast(t('至少需要一个其他账号才能同步', 'Need another account to sync'), true); return; }
+  if (document.getElementById('wbSyncMask')) return;
+  var mask = document.createElement('div');
+  mask.className = 'modal-mask';
+  mask.id = 'wbSyncMask';
+  var opts = targets.map(function (a) {
+    return '<option value="' + esc(a.uid || '') + '">' + esc(a.name || acctDisplayName(a.uid)) + '</option>';
+  }).join('');
+  mask.innerHTML = '<div class="modal-box"><h3>' + t('同步会话', 'Sync session') + '</h3>' +
+    '<div class="sub">' + t('来源账号：', 'From: ') + esc(fromName) + '。将读取该账号当前会话的最近 12 条对话，整理后发到目标账号。' + '</div>' +
+    '<div style="font-size:12px;margin-bottom:6px">' + t('目标账号', 'To account') + '</div>' +
+    '<select id="wbSyncTarget" style="width:100%;height:38px;border-radius:9px;border:1px solid var(--line2);background:var(--bg);color:var(--text);padding:0 10px;font-size:13px;outline:none">' + opts + '</select>' +
+    '<div class="sub" id="wbSyncHint" style="margin-top:10px;margin-bottom:0">' + t('目标账号会消耗积分；源账号不变。', 'Target account will use credits. Source account unchanged.') + '</div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn btn-ghost btn-sm" id="wbSyncCancel">' + t('取消', 'Cancel') + '</button>' +
+    '<button class="btn btn-primary btn-sm" id="wbSyncGo">' + t('开始同步', 'Start sync') + '</button>' +
+    '</div></div>';
+  document.body.appendChild(mask);
+  function close() { if (mask.parentNode) mask.parentNode.removeChild(mask); }
+  mask.querySelector('#wbSyncCancel').onclick = close;
+  mask.addEventListener('click', function (e) { if (e.target === mask) close(); });
+  mask.querySelector('#wbSyncGo').onclick = function () {
+    var toUid = mask.querySelector('#wbSyncTarget').value;
+    if (!toUid) { toast(t('请选择目标账号', 'Choose a target account'), true); return; }
+    var btn = this;
+    var hint = mask.querySelector('#wbSyncHint');
+    btn.disabled = true;
+    btn.textContent = t('正在提取…', 'Extracting…');
+    hint.textContent = t('正在读取源账号当前会话，请勿关闭窗口…', 'Reading source session, please keep the window open…');
+    var ctl = new AbortController();
+    var timer = setTimeout(function () { ctl.abort(); }, 240000);
+    fetch('/__wb_sync_session__', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fromUid: fromUid, toUid: toUid }), signal: ctl.signal
+    }).then(function (r) { clearTimeout(timer); return r.json(); }).then(function (d) {
+      if (d && d.ok) { close(); toast(d.msg || t('同步完成', 'Synced')); }
+      else { hint.textContent = (d && d.msg) || t('同步失败', 'Sync failed'); btn.disabled = false; btn.textContent = t('重试', 'Retry'); }
+    }).catch(function (e) {
+      clearTimeout(timer);
+      hint.textContent = t('同步失败：', 'Sync failed: ') + e.message;
+      btn.disabled = false;
+      btn.textContent = t('重试', 'Retry');
+    });
+  };
+}
+
 function viewCheckin() {
   if (!state.activity) loadActivity(function () { if (state.view === 'checkin') render('checkin'); });
   var s = state.stats || {};
@@ -857,8 +920,10 @@ function viewCheckin() {
         '<div><div class="metric-label">' + t('补登卡', 'Make-up') + '</div><div class="metric-val gold">' + (actCards || 0) + ' ' + t('张', '') + '</div></div>' +
       '</div>' +
       '<div class="acct-report">' + esc(x.report || '') + '</div>' +
-      '<div style="margin-top:8px"><button class="btn btn-ghost" onclick="sendDailyChat(\'' + esc(x.uid || '') + '\')">' +
-        t('打个招呼', 'Say hi') + '</button></div></div>';
+      '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">' +
+        '<button class="btn btn-ghost btn-sm" onclick="sendDailyChat(\'' + esc(x.uid || '') + '\')">' + t('打个招呼', 'Say hi') + '</button>' +
+        '<button class="btn btn-ghost btn-sm" onclick="openSessionSync(\'' + esc(x.uid || '') + '\')">' + t('同步会话', 'Sync session') + '</button>' +
+      '</div></div>';
   }).join('') : emptyBox('暂无账号');
   html += '</div></div>';
   return html;
