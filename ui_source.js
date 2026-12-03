@@ -742,32 +742,51 @@ var DAILY_CHAT_TOPICS = [
   '帮我安排今天的三个小任务，每个不超过十分钟。',
   '今天的幸运数字是多少？给我一个。'
 ];
-// 给指定账号随机发一句日常问候：在"扫码登录"区该账号自己的浏览器窗口里操作，
-// 点 logo 回首页 → 「在线使用 WorkBuddy」→ 对话页发消息，等回复生成完再收尾
+// 给指定账号随机发一句日常问候：全程后台隐藏窗口操作，不切换视图、不跳转网页对话框。
+// 后端在该账号自己的持久分区里完成 首页 →「在线使用 WorkBuddy」→ 对话页发消息，等回复结束再关窗。
 function sendDailyChat(uid) {
   var msg = DAILY_CHAT_TOPICS[Math.floor(Math.random() * DAILY_CHAT_TOPICS.length)];
-  toast(t('正在发送：', 'Sending: ') + msg);
-  // 先切到该账号的独立浏览器窗口（登录区），后端才能在该窗口内操作
-  var acc = (state.loginAccounts || []).filter(function (a) {
-    return String(a.uid || '').slice(0, 8) === String(uid || '').slice(0, 8);
-  })[0];
-  if (acc && acc.key) {
-    state.loginTab = 'acc:' + acc.key;
-    if (state.view !== 'login') state.view = 'login';
-    render('login');
-  }
-  setTimeout(function () {
-    // 后端最多等约 2 分钟（等回复生成完），这里留 150 秒兜底
-    var ctl = new AbortController();
-    var timer = setTimeout(function () { ctl.abort(); }, 150000);
-    fetch('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }), signal: ctl.signal })
-      .then(function (r) { clearTimeout(timer); return r.json(); })
-      .then(function (d) {
-        if (d && d.ok) { toast(d.msg || t('已发送', 'Sent')); loadActivity(function () { if (state.view === 'checkin') render('checkin'); }); }
-        else toast((d && d.msg) || t('发送失败', 'Send failed'), true);
-      })
-      .catch(function (e) { toast(t('发送失败：', 'Send failed: ') + e.message, true); });
-  }, 1600);
+  toast(t('后台发送中：', 'Sending in background: ') + msg);
+  // 后端最多等约 4 分钟（等回复生成完），这里留 260 秒兜底
+  var ctl = new AbortController();
+  var timer = setTimeout(function () { ctl.abort(); }, 260000);
+  fetch('/__wb_send_msg__', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ uid: uid, message: msg }), signal: ctl.signal })
+    .then(function (r) { clearTimeout(timer); return r.json(); })
+    .then(function (d) {
+      if (d && d.ok) { toast(d.msg || t('已发送', 'Sent')); loadActivity(function () { if (state.view === 'checkin') render('checkin'); }); }
+      else toast((d && d.msg) || t('发送失败', 'Send failed'), true);
+    })
+    .catch(function (e) { toast(t('发送失败：', 'Send failed: ') + e.message, true); });
+}
+
+// 切换问候模式：manual 手动点「打个招呼」；auto 每天定时、只给今日活跃未打卡的账号发
+function setGreetMode(mode) {
+  fetch('/__wb_shell_config__', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ greetMode: mode }) })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d || !d.ok) throw new Error('保存失败');
+      state.shellCfg = d.config;
+      toast(mode === 'auto'
+        ? t('已开启自动问候：每天定时只给未打卡账号发一句，后台静默执行', 'Auto greeting on: daily, one message to accounts not yet checked in')
+        : t('已切换为手动问候模式', 'Switched to manual greeting'));
+      if (state.view === 'checkin') render('checkin');
+    })
+    .catch(function (e) { toast(t('问候模式切换失败：', 'Failed to switch greeting mode: ') + e.message, true); });
+}
+
+// 立即执行一次自动问候（只挑今日未打卡账号），用于手动验证
+function runGreetNow() {
+  toast(t('正在后台检查活跃状态并问候未打卡账号…', 'Checking activity and greeting unchecked accounts in background…'));
+  fetch('/__wb_greet__', { method: 'POST' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (!d || d.ok === false) throw new Error((d && (d.msg || d.error)) || '执行失败');
+      var ok = (d.results || []).filter(function (x) { return x.ok; }).length;
+      toast(t('自动问候完成：', 'Auto greeting done: ') + ok + ' / ' + (d.results || []).length + t(' 个账号已发送', ' accounts sent'));
+      loadActivity(function () { if (state.view === 'checkin') render('checkin'); });
+    })
+    .catch(function (e) { toast(t('自动问候失败：', 'Auto greeting failed: ') + e.message, true); });
 }
 
 // 给指定账号发一条消息（网页版对话页）
@@ -853,6 +872,7 @@ function viewCheckin() {
   var accts = acctList();
   var checked = accts.filter(function (x) { return x.checked; }).length;
   var mode = (state.shellCfg && state.shellCfg.checkinMode) || 'manual';
+  var greetMode = (state.shellCfg && state.shellCfg.greetMode) || 'manual';
   var html = '';
   html += '<div class="hero"><div class="hero-in"><div class="hero-txt">' +
     (mode === 'auto'
@@ -868,6 +888,21 @@ function viewCheckin() {
         ? '<button class="btn btn-ghost" onclick="setCheckinMode(\'manual\')">' + t('切换为手动签到', 'Switch to Manual') + '</button>'
         : '<button class="btn btn-ghost" onclick="setCheckinMode(\'auto\')">' + t('自动每日签到', 'Auto Daily Check-in') + '</button>') +
       '<button class="btn btn-ghost" onclick="loadData(\'checkin\')">' + ICONS.refresh + ' ' + t('刷新状态', 'Refresh') + '</button></div></div></div></div>';
+  // 自动问候（活跃打卡）模式：自动=每天定时只给未打卡账号发；手动=点账号卡「打个招呼」
+  html += '<div class="section"><div class="note-box">' +
+    '<div class="note-title">' + t('自动问候（活跃打卡）', 'Auto greeting (activity)') + ' · ' +
+      (greetMode === 'auto' ? t('自动模式', 'Auto') : t('手动模式', 'Manual')) + '</div>' +
+    '<div class="note-line">' +
+      (greetMode === 'auto'
+        ? t('已开启：每天 ', 'Enabled: daily at ') + '<b>' + esc((state.shellCfg && state.shellCfg.greetTime) || '08:20') + '</b>' +
+          t(' 自动检查各账号活跃状态，只给今日未打卡的账号随机发一句日常问候，全程后台静默、不跳转页面，等回复生成完再结束。', ' — checks activity and sends one random greeting only to accounts not yet checked in today; runs silently in the background and waits for the full reply.')
+        : t('手动模式：点下方每个账号的「打个招呼」后台发一句；想每天自动补活跃，切换为自动问候（需保持应用在托盘后台运行）。', 'Manual mode: click "Say hi" on an account card to send one message in the background; switch to auto for daily activity check-in (app stays in tray).')) +
+    '</div></div><div class="hero-actions" style="margin-top:10px">' +
+      (greetMode === 'auto'
+        ? '<button class="btn btn-ghost" onclick="setGreetMode(\'manual\')">' + t('切换为手动问候', 'Switch to Manual') + '</button>'
+        : '<button class="btn btn-ghost" onclick="setGreetMode(\'auto\')">' + t('自动每日问候', 'Auto Daily Greeting') + '</button>') +
+      '<button class="btn btn-ghost" onclick="runGreetNow()">' + t('立即问候未打卡账号', 'Greet Unchecked Now') + '</button>' +
+    '</div></div>';
   html += statusBoxHtml();
   // 两种机制说明：积分签到（自动）+ 活跃打卡（需官方客户端）
   html += '<div class="section"><div class="note-box">' +
